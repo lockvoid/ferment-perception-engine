@@ -174,16 +174,16 @@ pub struct Preparation {
 
 struct Registration {
     provider: Provider,
-    _handle: ort::ep::ExecutionProviderLibrary,
 }
 
 static API: OnceLock<Result<Api>> = OnceLock::new();
 static REGISTERED: Mutex<BTreeMap<String, Registration>> = Mutex::new(BTreeMap::new());
 
-/// Discover, prepare (possibly download), and register certified EPs into the
-/// same ORT environment sessions use. Call only on a blocking worker.
-pub fn prepare() -> Result<Preparation> {
-    let environment = Environment::current().map_err(|e| e.to_string())?;
+/// Discover, prepare (possibly download), and register certified EPs into
+/// `environment`, the ORT environment sessions use. A registered library
+/// stays registered for the life of the environment. Call only on a
+/// blocking worker.
+pub fn prepare(environment: &Environment) -> Result<Preparation> {
     let api = API.get_or_init(Api::load).as_ref().map_err(Clone::clone)?;
     let mut registered = REGISTERED.lock().unwrap_or_else(PoisonError::into_inner);
     let mut handle = ptr::null_mut();
@@ -237,7 +237,7 @@ pub fn prepare() -> Result<Preparation> {
                     "catalog returned an unavailable EP library: {path}"
                 ));
             }
-            let handle = environment
+            environment
                 .register_ep_library(&entry.name, &library)
                 .map_err(|e| e.to_string())?;
             Ok(Registration {
@@ -245,7 +245,6 @@ pub fn prepare() -> Result<Preparation> {
                     name: entry.name.clone(),
                     library,
                 },
-                _handle: handle,
             })
         };
         match register() {
@@ -262,12 +261,13 @@ pub fn prepare() -> Result<Preparation> {
         devices: environment
             .devices()
             .map(|d| {
+                let hardware = d.hardware_device();
                 Ok(format!(
                     "{} / {} / {:?} / {}",
                     d.ep().map_err(|e| e.to_string())?,
-                    d.vendor().map_err(|e| e.to_string())?,
-                    d.ty(),
-                    d.id()
+                    hardware.vendor().map_err(|e| e.to_string())?,
+                    hardware.ty(),
+                    hardware.id()
                 ))
             })
             .collect::<Result<_>>()?,
@@ -304,9 +304,10 @@ static NATIVE_ORT: OnceLock<Result<NativeOrt>> = OnceLock::new();
 fn assignment_api() -> Result<&'static native_ort::OrtApi> {
     let native = NATIVE_ORT
         .get_or_init(|| unsafe {
-            // The same DLL ort already loaded. Get API 28 using its own header:
-            // ort-sys rc.12 omits KernelInfo_GetOperatorSinceVersion, shifting all
-            // later members by one. Its late API-24 table cannot be used here.
+            // The same DLL ort already loaded. Get API 28 using its own header.
+            // ort-sys rc.12 omitted KernelInfo_GetOperatorSinceVersion, which
+            // shifted every later member of its table by one; rc.15 has it. This
+            // view depends on neither.
             let library = Library::new(runtime_path()?).map_err(|e| e.to_string())?;
             let get_base = library
                 .get::<unsafe extern "system" fn() -> *const native_ort::OrtApiBase>(

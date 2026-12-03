@@ -27,7 +27,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 # fixtures pin BIT PATTERNS: without it `ort` has no `f16` element type and the
 # halves would have to be promoted at the door and rounded again inside the
 # graph. `EngineFacadeSmokeTest` on cuts-36 is what found the door shut.
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-24", "half"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24", "half", "coreml", "cuda", "directml", "xnnpack"] }
 pulp = { version = "0.22.3", default-features = false, features = ["std", "x86-v3"] }
 realfft = { version = "3.5", features = ["wasm_simd"] }
 rubato = "0.16"

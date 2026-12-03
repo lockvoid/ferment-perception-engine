@@ -362,7 +362,8 @@ impl OrtBackend {
         }
         #[cfg(windows)]
         {
-            let preparation = winml_native::prepare().map_err(EngineError::inference)?;
+            let preparation = winml_native::prepare(&crate::ort_runtime::environment()?)
+                .map_err(EngineError::inference)?;
             for warning in &preparation.warnings {
                 tracing::warn!(%warning, "Windows ML EP preparation failed; automatic selection uses available EPs");
             }
@@ -382,8 +383,9 @@ impl OrtBackend {
         provider: OrtExecutionProvider,
         #[cfg_attr(not(windows), allow(unused_variables))] gpu: Option<u32>,
     ) -> Result<ort::session::builder::SessionBuilder> {
-        let mut builder =
-            Session::builder().map_err(|error| EngineError::inference(error.to_string()))?;
+        let environment = crate::ort_runtime::environment()?;
+        let mut builder = Session::builder(&environment)
+            .map_err(|error| EngineError::inference(error.to_string()))?;
         #[cfg(windows)]
         {
             builder = builder
@@ -431,8 +433,6 @@ impl OrtBackend {
                     // SessionBuilder otherwise defaults to MaxEfficiency and
                     // can pick a catalog EP after another model registers it.
                     // Explicit CPU placements must remain CPU-only.
-                    let environment = ort::environment::Environment::current()
-                        .map_err(|error| EngineError::inference(error.to_string()))?;
                     let devices: Vec<_> = environment
                         .devices()
                         .filter(|device| device.ep().ok() == Some("CPUExecutionProvider"))
@@ -457,16 +457,13 @@ impl OrtBackend {
                     .with_memory_pattern(false)
                     .map_err(|error| EngineError::inference(error.to_string()))?;
                 #[cfg(windows)]
-                let environment = ort::environment::Environment::current()
-                    .map_err(|error| EngineError::inference(error.to_string()))?;
-                #[cfg(windows)]
                 let chosen = gpu.map(|card| {
                     let devices: Vec<_> = environment.devices().collect();
                     let entries: Vec<_> = devices
                         .iter()
                         .map(|device| DeviceEntry {
-                            gpu: device.ty() == ort::memory::DeviceType::GPU,
-                            id: device.id(),
+                            gpu: device.hardware_device().ty() == ort::memory::DeviceType::GPU,
+                            id: device.hardware_device().id(),
                             cpu_provider: device.ep().ok() == Some("CPUExecutionProvider"),
                         })
                         .collect();
@@ -833,9 +830,10 @@ impl InferenceBackend for OrtBackend {
             .expect(LIVE)
             .metadata()
             .map_err(|error| EngineError::inference(error.to_string()))?;
-        // ort 2.0.0-rc.12 turns ORT's null missing-value pointer into Some("").
-        // Check the key table so a nameless encoder cannot masquerade as one
-        // with a declared (empty) checkpoint identity.
+        // ort 2.0.0-rc.12 turned ORT's null missing-value pointer into Some("");
+        // rc.15 returns None. Check the key table either way, so a nameless
+        // encoder cannot masquerade as one with a declared (empty) checkpoint
+        // identity.
         if !metadata
             .custom_keys()
             .map_err(|error| EngineError::inference(error.to_string()))?
@@ -1195,6 +1193,10 @@ mod tests {
         ]);
     }
 }
+
+#[cfg(test)]
+#[path = "ort_missing_runtime_tests.rs"]
+mod missing_runtime_tests;
 
 #[cfg(test)]
 #[path = "ort_parakeet_policy_tests.rs"]

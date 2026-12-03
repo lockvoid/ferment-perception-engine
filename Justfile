@@ -7,8 +7,9 @@ set shell := ["bash", "-uc"]
 default:
     @just --list --unsorted
 
-# `ort` deadlocks — it does not fail — when its dynamic library cannot be
-# loaded, so the ORT tests need `ORT_DYLIB_PATH` naming a file before they run.
+# The ORT tests run a real ONNX Runtime, so `ORT_DYLIB_PATH` has to name its
+# file before they start. Without one they fail (with `ort` 2.0.0-rc.12 they
+# hung).
 #
 # clippy + tests + fmt + license gate — what CI will run
 check:
@@ -80,8 +81,8 @@ fmt:
     cargo fmt
 
 # Fetch the ONNX Runtime this repo's ort backend loads (arm64, CoreML EP) into
-# the vendor path. Pins onnxruntime 1.24.x to match `ort 2.0.0-rc.12`
-# (api-24). Overrides: ORT_DYLIB_PATH copies your own library instead;
+# the vendor path. Pins onnxruntime 1.24.x to match the `api-24` feature
+# `ort` is built with. Overrides: ORT_DYLIB_PATH copies your own library instead;
 # ORT_VERSION pins a different onnxruntime release.
 provision-ort-mac:
     #!/usr/bin/env bash

@@ -29,6 +29,8 @@ mod model_io;
 mod native_worker;
 #[cfg(all(feature = "ort", not(target_arch = "wasm32")))]
 mod ort_backend;
+#[cfg(all(feature = "ort", not(target_arch = "wasm32")))]
+mod ort_runtime;
 pub mod prediction_permit;
 #[cfg(any(
     all(feature = "ort", not(target_arch = "wasm32")),
@@ -53,6 +55,8 @@ pub use locator::{ModelLocator, ModelPaths, SharedModelLocator};
 pub use model::{ModelId, ModelVersion};
 #[cfg(all(feature = "ort", not(target_arch = "wasm32")))]
 pub use ort_backend::{OrtBackend, OrtExecutionProvider};
+#[cfg(all(feature = "ort", not(target_arch = "wasm32")))]
+pub use ort_runtime::load_ort_runtime;
 #[cfg(any(
     all(feature = "ort", not(target_arch = "wasm32")),
     all(feature = "coreai", target_os = "macos"),

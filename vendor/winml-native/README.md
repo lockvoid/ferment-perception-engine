@@ -19,10 +19,11 @@ by `session.record_ep_graph_assignment_info=1`; availability is not execution.
 `include/` contains unmodified C headers from the pinned NuGet (archive SHA-256
 `35d6e84feb4142e8cecaf36704fa3ab0fc8251d892850fb80e8341f7d09653a3`).
 Bindgen derives the assignment API table from these headers. `ort-sys` rc.12
-omits `KernelInfo_GetOperatorSinceVersion`, so its later API-24 fields have
-different offsets from Windows ML 1.28.3. Registration/device APIs precede
-that mismatch; assignment uses a separate, correctly generated API-28 view
-of the same runtime and session. It fails explicitly with older runtimes.
+omitted `KernelInfo_GetOperatorSinceVersion`, so its later API-24 fields had
+different offsets from Windows ML 1.28.3; rc.15 has the field. Registration
+and device APIs precede that mismatch; assignment keeps its separate,
+correctly generated API-28 view of the same runtime and session. It fails
+explicitly with older runtimes.
 
 The native A4000 catalog probe and real-model goldens are recorded in Hypr's
 `docs/dev/windows-ml-20261116.md`. This is an internal runtime boundary shared

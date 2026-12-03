@@ -11,7 +11,7 @@
 //! dependency on `crates/*` cannot resolve from a lane worktree of that repo —
 //! the same reason `ferment-kine` keeps its bindings beside its crate.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -122,12 +122,12 @@ static ORT_RUNTIME: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// substitute — the ONNX Runtime AAR reports `git-branch=HEAD`, not
 /// `rel-1.29.0`, so it names no version at all.
 ///
-/// Idempotent for the SAME path, an error for a different one. Measured in
-/// `ort` 2.0.0-rc.12: `init_from` is `OnceLock::get_or_try_init` over the dylib
-/// handle and `commit()` is `try_insert_with`, so a second call there is a
-/// silent no-op that keeps the FIRST library — it does not fail, and it does
-/// not switch. Passing that silence through would be a lie: a caller naming a
-/// second runtime would be told it loaded. It is refused instead.
+/// Idempotent for the SAME path, an error for a different one. `ort` keeps
+/// the FIRST library it loads (2.0.0-rc.15: `init_from` is
+/// `OnceLock::get_or_try_init` over the dylib handle), so a second
+/// `init_from` with another path is a silent no-op — it does not fail, and it
+/// does not switch. Passing that silence through would be a lie: a caller
+/// naming a second runtime would be told it loaded. It is refused instead.
 ///
 /// That is not a theoretical tidiness. While this lane was under review the
 /// device suite's `ortLoadsFromTheAarAndNamesItsVersion` was measured to pass
@@ -136,25 +136,20 @@ static ORT_RUNTIME: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// initialised. Refusing the mismatch is what makes that test able to fail.
 ///
 /// The other order is refused too: a session created BEFORE `engine_init`
-/// makes `ort` load its platform default lazily (`libonnxruntime.so`, which
-/// the APK's linker namespace resolves), and `commit()` then answers `false`
-/// because the environment already existed. Recording the path at that point
-/// would name a runtime this process never loaded through it.
+/// makes the engine load the platform default (`libonnxruntime.so`, which the
+/// APK's linker namespace resolves) and create the environment from it;
+/// `load_ort_runtime` then answers `false` because the environment already
+/// exists. Recording the path at that point would name a runtime this process
+/// never loaded through it.
 ///
 /// # The probe
-/// The load is attempted HERE first, and every failure is reported from here.
-/// `ort` 2.0.0-rc.12 **hangs** rather than erroring on ANY load failure: its
-/// loader closure runs inside `G_ORT_LIB`'s `std::sync::Once`, and building
-/// the failure (`ort::error::Error::new_internal`) calls `ort::api()`, which
-/// re-enters that same still-running `Once` through `setup_api` and blocks on
-/// its futex forever. Not an Android quirk — the same stack reproduces on
-/// macOS in a few microseconds of CPU and then never returns.
-///
-/// `ort::load_dylib_from_path` can fail three ways inside that `Once`, so
-/// [`probe_runtime_version`] checks all three: the `dlopen`, the presence of
+/// The load is attempted HERE first, and every failure is reported from here,
+/// against the path the caller gave. [`probe_runtime_version`] makes the three
+/// checks `ort` makes when it loads the library: the `dlopen`, the presence of
 /// `OrtGetApiBase`, and the API-level floor (a runtime below `1.MINOR_VERSION`
-/// is rejected — the one mode a version string alone can see, and the one that
-/// a change of ONNX Runtime coordinate would otherwise turn into a hang).
+/// is rejected). `ort` 2.0.0-rc.15 reports each of them as an error;
+/// 2.0.0-rc.12 hung on every one, which is why the probe was written. It
+/// stays because it is the only route to the version string.
 #[uniffi::export]
 pub fn engine_init(ort_library_path: String) -> FfiResult<String> {
     let mut runtime = ORT_RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
@@ -167,12 +162,11 @@ pub fn engine_init(ort_library_path: String) -> FfiResult<String> {
         return Ok(info.clone());
     }
     let version = probe_runtime_version(&ort_library_path)?;
-    let committed = ort::init_from(&ort_library_path)
-        .map_err(|error| {
+    let created =
+        ferment_engine_infer::load_ort_runtime(Path::new(&ort_library_path)).map_err(|error| {
             EngineFfiError::new(format!("could not load {ort_library_path}: {error}"))
-        })?
-        .commit();
-    if !committed {
+        })?;
+    if !created {
         return Err(EngineFfiError::new(format!(
             "ONNX Runtime was initialised before engine_init (a session ran first); '{ort_library_path}' is not what this process loaded"
         )));
@@ -269,11 +263,11 @@ pub fn infer_smoke(model_path: String, providers: Vec<String>) -> FfiResult<Smok
 /// is the only route to `OrtGetApiBase()->GetVersionString()` — the one place
 /// ONNX Runtime states its release.
 ///
-/// It reproduces every check `ort::load_dylib_from_path` makes inside its
-/// `Once`, because each of them is a deadlock there and a message here: the
-/// `dlopen` itself, the presence of `OrtGetApiBase`, and the API-level floor.
-/// The version parse is `ort`'s own — minor component, unparsable reads as 0 —
-/// so the two cannot disagree about which runtimes are acceptable.
+/// It makes every check `ort` makes when it loads the library, so each
+/// failure is a message here, before `ort` is asked: the `dlopen` itself, the
+/// presence of `OrtGetApiBase`, and the API-level floor. The version parse is
+/// `ort`'s own — minor component, unparsable reads as 0 — so the two cannot
+/// disagree about which runtimes are acceptable.
 ///
 /// The handle is dropped at the end of the call, before `ort` loads the same
 /// file itself. `dlopen` is refcounted and the second load re-opens it, so the
@@ -389,19 +383,20 @@ mod tests {
         assert_eq!(error.to_string(), "unknown execution provider 'tpu'");
     }
 
-    /// A session (or any `ort::init`) that created the environment BEFORE
-    /// `engine_init` leaves `ort` on the runtime it loaded lazily; `commit()`
+    /// A session that created the environment BEFORE `engine_init` leaves the
+    /// process on the runtime the engine loaded for it; `load_ort_runtime`
     /// answers `false` and `engine_init` must refuse rather than record a path
     /// this process never loaded through it.
     ///
-    /// Kill: discard `commit()`'s `bool` — the call returns `Ok` and records
-    /// the path.
+    /// Kill: discard `load_ort_runtime`'s `bool` — the call returns `Ok` and
+    /// records the path.
     #[test]
     #[ignore = "needs an ONNX Runtime (ORT_DYLIB_PATH)"]
     fn engine_init_after_a_lazy_environment_is_refused() {
         let path = std::env::var("ORT_DYLIB_PATH").expect("ORT_DYLIB_PATH");
         // Whoever gets there first — this call or a sibling test's session.
-        let _ = ort::init_from(&path).expect("the runtime loads").commit();
+        let _ =
+            ferment_engine_infer::load_ort_runtime(Path::new(&path)).expect("the runtime loads");
         let error = engine_init(path).unwrap_err();
         assert!(
             error.to_string().contains("initialised before engine_init"),
