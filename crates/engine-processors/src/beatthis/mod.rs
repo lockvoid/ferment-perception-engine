@@ -1,6 +1,6 @@
 //! Beat / downbeat / tempo analysis using the BeatThis ensemble (3 ONNX
 //! models) plus DBN-style post-processing (peak picking + Viterbi meter
-//! detection + linear-fit beat-grid quantization).
+//! detection + constant beat-grid quantization).
 //!
 //! Pipeline:
 //! 1. Decode audio → resample 22.05 kHz mono
@@ -10,13 +10,13 @@
 //!    Viterbi meter detection (3/4/5/6/7), or the madmom bar-pointer DBN
 //!    (`dbn`), which enforces a continuous bar through material the
 //!    peak-picker follows literally
-//! 5. Warp-lattice quantization (`lattice` + `quantize`) → segments, snapped
-//!    beats, BPM and stability metrics
+//! 5. Beat-grid quantization (`quantize`, Mixxx's `beat_utils`) → one
+//!    constant-tempo segment, snapped beats, BPM and stability metrics
 //! 6. Energy column + loudness structure over the downbeat lattice
 
+pub mod beat_utils;
 pub mod config;
 pub mod dbn;
-pub mod lattice;
 pub mod mel;
 pub mod meter;
 pub mod peaks;

@@ -12,7 +12,7 @@
 
 use super::meter::{MeterResult, majority_phase};
 use super::postprocess::{self, ProcessResult};
-use super::quantize::quantize_supported_beats;
+use super::quantize::{quantize_beats, quantize_bounded};
 
 mod paged;
 #[cfg(test)]
@@ -56,9 +56,9 @@ impl Decoded {
     }
 }
 
-/// DBN decode shaped like [`postprocess::process`]. The shared quantizer uses
-/// observed beats as tempo evidence and bridges inferred ones; raw decoder
-/// output is unchanged. The meter is not re-detected from downbeat scores:
+/// DBN decode shaped like [`postprocess::process`]. The shared quantizer builds
+/// the grid from every decoded beat; only observed downbeats vote its bar
+/// phase. Raw decoder output is unchanged. The meter is not re-detected from downbeat scores:
 /// the winning HMM's bar length IS the meter, and the phase falls out of the
 /// decoded beat numbers. Falls back to the minimal peak-pick when the decode
 /// yields fewer than two beats.
@@ -110,30 +110,28 @@ fn finish(
         phase: majority_phase(&downbeat_indices, decoded.bar_length),
         raw_meter: decoded.bar_length,
     };
-    // A Viterbi path includes inferred beats through weak observations. They
-    // are valid raw timing hypotheses, not evidence of a local tempo change.
-    // Reuse the minimal peak-picker's positive-logit boundary (p > 0.5), on
-    // either beat OR downbeat channel, at the decoder's corrected frame.
+    // A Viterbi path includes inferred beats through weak observations. Only
+    // observed downbeats vote the bar phase: the minimal peak-picker's
+    // positive-logit boundary (p > 0.5), on either beat OR downbeat channel,
+    // at the decoder's corrected frame.
     let supported_downbeats = downbeat_indices
         .iter()
         .filter(|&&i| support[i])
         .map(|&i| decoded.beat_times[i])
         .collect::<Vec<_>>();
     let quantized = if max_events == usize::MAX {
-        quantize_supported_beats(
+        quantize_beats(
             &decoded.beat_times,
             &supported_downbeats,
             Some(meter),
             track_duration,
-            support,
         )
     } else {
-        super::quantize::quantize_bounded(
+        quantize_bounded(
             &decoded.beat_times,
             &supported_downbeats,
             Some(meter),
             track_duration,
-            Some(support),
             max_events,
         )?
     };

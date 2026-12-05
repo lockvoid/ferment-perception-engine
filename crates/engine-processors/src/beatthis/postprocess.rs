@@ -67,14 +67,7 @@ fn finish(
     }
     let raw_downbeats = pick_raw_downbeats(&beat_times, &downbeat_scores, 3);
     let meter = detect_meter(&downbeat_scores);
-    let quantized = quantize_bounded(
-        &beat_times,
-        &raw_downbeats,
-        meter,
-        track_duration,
-        None,
-        limit,
-    )?;
+    let quantized = quantize_bounded(&beat_times, &raw_downbeats, meter, track_duration, limit)?;
     Ok(ProcessResult {
         beats: beat_times,
         downbeats: raw_downbeats,
