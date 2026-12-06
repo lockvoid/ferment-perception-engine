@@ -19,7 +19,9 @@ use ferment_engine_processors::dasheng::config::{
     EMBEDDING_DIM, MEL_BANDS, MEL_FRAMES, MEL_SPEC, PATCH_CHANNELS, PATCH_COUNT, PATCH_FRAMES,
     TOP_DB, WINDOW_SAMPLES,
 };
-use ferment_engine_processors::dasheng::frontend::{mel, patches};
+use ferment_engine_processors::dasheng::frontend::mel;
+#[cfg(all(feature = "ort", not(target_arch = "wasm32")))]
+use ferment_engine_processors::dasheng::frontend::patches;
 use ferment_engine_test_fixtures::export;
 
 const CASES: [(&str, &str, &str, &str); 2] = [

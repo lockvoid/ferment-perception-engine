@@ -88,6 +88,7 @@ fn mark_old(path: &Path) {
         .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
         .unwrap();
 }
+#[cfg(feature = "ort")]
 fn sidecar(path: &Path) -> serde_json::Value {
     serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap()
 }
