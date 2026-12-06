@@ -78,6 +78,8 @@ fn fixture(rate: Option<(u32, u32)>) -> (crate::EncodeBackends, Arc<CapturingVid
     let video = Arc::new(CapturingVideo {
         info: MediaInfo {
             container: ContainerFormat::Mp4,
+            tags: Default::default(),
+            artwork: None,
             duration,
             streams: vec![stream],
         },

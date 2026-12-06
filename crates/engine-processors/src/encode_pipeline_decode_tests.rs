@@ -35,6 +35,8 @@ impl VideoIo for Observed {
     async fn probe(&self, _: &Path) -> ferment_engine_media::Result<MediaInfo> {
         Ok(MediaInfo {
             container: ContainerFormat::Mp4,
+            tags: Default::default(),
+            artwork: None,
             duration: None,
             streams: vec![StreamInfo {
                 index: 0,

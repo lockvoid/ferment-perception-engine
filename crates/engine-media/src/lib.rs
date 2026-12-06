@@ -38,8 +38,8 @@ pub use io::{
 };
 pub use media::{
     AacProfile, AudioTiming, Codec, ColorInfo, ColorMatrix, ColorPrimaries, ColorRange,
-    ContainerFormat, DecoderConfiguration, MediaInfo, MediaKind, NalUnit, Packetization,
-    ProResProfile, StreamInfo, TransferCharacteristic,
+    ContainerFormat, DecoderConfiguration, MAX_ARTWORK_BYTES, MediaInfo, MediaKind, MediaTags,
+    NalUnit, Packetization, ProResProfile, StreamInfo, TransferCharacteristic,
 };
 pub use mux::{
     AudioMuxTrack, MuxBackend, MuxFormat, MuxOutput, MuxSession, MuxSettings, MuxTrackId, Muxer,

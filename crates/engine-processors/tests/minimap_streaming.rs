@@ -180,6 +180,8 @@ impl VideoIo for Video {
         ));
         Ok(MediaInfo {
             container: ContainerFormat::Mp4,
+            tags: Default::default(),
+            artwork: None,
             duration,
             streams: vec![StreamInfo {
                 index: 0,

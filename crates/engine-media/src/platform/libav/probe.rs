@@ -18,8 +18,8 @@ use ffmpeg_next::ffi;
 use super::{check_av, init};
 use crate::{
     AudioTiming, Codec, ColorInfo, ColorMatrix, ColorPrimaries, ColorRange, ContainerFormat,
-    DecoderConfiguration, MediaInfo, MediaKind, MediaTime, ProResProfile, Result, StreamInfo,
-    TimeBase, TransferCharacteristic, VideoError,
+    DecoderConfiguration, MAX_ARTWORK_BYTES, MediaInfo, MediaKind, MediaTags, MediaTime,
+    ProResProfile, Result, StreamInfo, TimeBase, TransferCharacteristic, VideoError,
 };
 
 /// Open `source` with libavformat and describe it.
@@ -96,6 +96,58 @@ pub(super) fn describe(input: &mut ffmpeg_next::format::context::Input) -> Resul
         container: container_format(&format_name),
         duration: container_duration,
         streams,
+        tags: tags_of(input),
+        artwork: artwork_of(input),
+    })
+}
+
+/// The container's tags. Ogg and FLAC keep theirs on the audio stream.
+fn tags_of(input: &ffmpeg_next::format::context::Input) -> MediaTags {
+    let container = input.metadata();
+    let stream = input
+        .streams()
+        .find(|stream| stream.parameters().medium() == ffmpeg_next::media::Type::Audio);
+    let audio = stream.as_ref().map(|stream| stream.metadata());
+    let tag = |key: &str| {
+        container
+            .get(key)
+            .or_else(|| audio.as_ref().and_then(|tags| tags.get(key)))
+            .and_then(shown_tag)
+    };
+    MediaTags {
+        title: tag("title"),
+        artist: tag("artist"),
+        album: tag("album"),
+        album_artist: tag("album_artist"),
+        genre: tag("genre"),
+        date: tag("date"),
+    }
+}
+
+/// A tag as shown: trimmed, at most 512 characters, `None` when empty.
+fn shown_tag(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.chars().take(512).collect())
+}
+
+/// The first attached picture (cover art), as stored, within bounds.
+fn artwork_of(input: &ffmpeg_next::format::context::Input) -> Option<Vec<u8>> {
+    input.streams().find_map(|stream| {
+        if !stream
+            .disposition()
+            .contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)
+        {
+            return None;
+        }
+        // SAFETY: an attached-picture stream owns `attached_pic` for the
+        // lifetime of the open context; its data is `size` readable bytes or
+        // null, and the copy below ends the borrow.
+        let packet = unsafe { &(*stream.as_ptr()).attached_pic };
+        let size = usize::try_from(packet.size).ok()?;
+        if packet.data.is_null() || size == 0 || size > MAX_ARTWORK_BYTES {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(packet.data, size) }.to_vec())
     })
 }
 
@@ -126,7 +178,15 @@ fn stream_info(
     let raw = unsafe { &*parameters.as_ptr() };
 
     let time_base = rational_time_base(stream.time_base())?;
-    let kind = media_kind(raw.codec_type);
+    // Cover art arrives as a one-picture video stream: it is no video track.
+    let kind = if stream
+        .disposition()
+        .contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)
+    {
+        MediaKind::Picture
+    } else {
+        media_kind(raw.codec_type)
+    };
     let codec = codec_of(raw.codec_id, raw.profile);
     let is_video = kind == MediaKind::Video;
     let is_audio = kind == MediaKind::Audio;

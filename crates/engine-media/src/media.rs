@@ -20,6 +20,9 @@ pub enum MediaKind {
     Audio,
     Subtitle,
     Data,
+    /// A still picture the file carries, such as an album cover: not a
+    /// video track. Its bytes are [`MediaInfo::artwork`].
+    Picture,
     Unknown,
 }
 
@@ -379,11 +382,31 @@ pub struct StreamInfo {
     pub decoder_configuration: DecoderConfiguration,
 }
 
+/// The largest cover picture a probe returns, as stored.
+pub const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
+
+/// What a file says about itself, as a library or a DJ deck shows it.
+/// Values are trimmed and at most 512 characters; an empty tag is `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaTags {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub genre: Option<String>,
+    pub date: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaInfo {
     pub container: ContainerFormat,
     pub duration: Option<MediaTime>,
     pub streams: Vec<StreamInfo>,
+    /// The file's own tags: ID3, MP4, Vorbis comments and the like.
+    pub tags: MediaTags,
+    /// The cover picture the file carries, as stored (JPEG or PNG), when it
+    /// has one of at most [`MAX_ARTWORK_BYTES`].
+    pub artwork: Option<Vec<u8>>,
 }
 
 impl MediaInfo {
