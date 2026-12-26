@@ -186,6 +186,13 @@ impl VideoIo for Video {
             artwork: None,
             duration: Some(stamp(100_000)),
             streams: vec![StreamInfo {
+                codec_tag: [0; 4],
+                dxv: None,
+                has_alpha: false,
+                is_rgb: false,
+                all_keyframes: false,
+                still: false,
+                field_order: Default::default(),
                 index: 0,
                 kind: MediaKind::Video,
                 codec: Codec::H264,

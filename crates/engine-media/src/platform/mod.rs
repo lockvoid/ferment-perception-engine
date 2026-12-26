@@ -13,6 +13,10 @@ pub mod libav;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+// The Windows counterpart to the native VideoToolbox decoder and encoder.
+#[cfg(target_os = "windows")]
+pub mod windows;
+
 #[cfg(target_os = "android")]
 pub mod android;
 
@@ -29,3 +33,27 @@ pub mod android_codec_selection;
 
 #[cfg(any(target_os = "android", test))]
 mod android_decode_fallback;
+
+struct QaOverrides {
+    #[cfg(any(windows, target_os = "macos"))]
+    decoder: Option<String>,
+    encoder: bool,
+}
+
+fn qa() -> &'static QaOverrides {
+    static VALUES: std::sync::OnceLock<QaOverrides> = std::sync::OnceLock::new();
+    VALUES.get_or_init(|| QaOverrides {
+        #[cfg(any(windows, target_os = "macos"))]
+        decoder: std::env::var("FERMENT_QA_HIDE_GPU_DECODER").ok(),
+        encoder: std::env::var("FERMENT_QA_HIDE_GPU_ENCODER").as_deref() == Ok("1"),
+    })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn gpu_decoder_hidden(name: &str) -> bool {
+    qa().decoder.as_deref() == Some(name)
+}
+
+pub(crate) fn gpu_encoder_hidden() -> bool {
+    qa().encoder
+}

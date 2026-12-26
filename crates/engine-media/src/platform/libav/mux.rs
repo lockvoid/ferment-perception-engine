@@ -192,7 +192,7 @@ fn hevc_kind(unit: &[u8]) -> Result<u8> {
     Ok((unit[0] >> 1) & 0x3f)
 }
 
-fn nal_units(data: &[u8], width: u8) -> Result<Vec<&[u8]>> {
+pub(super) fn nal_units(data: &[u8], width: u8) -> Result<Vec<&[u8]>> {
     if !(1..=4).contains(&width) {
         return Err(VideoError::InvalidData(
             "invalid NAL length prefix width".into(),
@@ -499,6 +499,20 @@ unsafe fn describe_codec(
         // SAFETY: `parameters` is this stream's, allocated with it.
         unsafe { (*parameters).codec_tag = prores_tag(*profile) };
     }
+    if let Codec::Hap(format) = codec {
+        use crate::HapFormat;
+        let tag = match format {
+            HapFormat::Hap => *b"Hap1",
+            HapFormat::Alpha => *b"Hap5",
+            HapFormat::Q => *b"HapY",
+            HapFormat::QAlpha => *b"HapM",
+            HapFormat::AlphaOnly => *b"HapA",
+            HapFormat::R => *b"Hap7",
+            HapFormat::Hdr => *b"HapH",
+        };
+        // SAFETY: the stream owns its parameters until finalization.
+        unsafe { (*parameters).codec_tag = u32::from_le_bytes(tag) };
+    }
     if *codec == Codec::Hevc {
         // Admission validates out-of-band VPS/SPS/PPS; write_packet refuses
         // new in-band sets and removes duplicates. FFmpeg then writes complete
@@ -556,6 +570,7 @@ fn codec_id(codec: &Codec) -> ffi::AVCodecID {
         Codec::Vp8 => AV_CODEC_ID_VP8,
         Codec::Vp9 => AV_CODEC_ID_VP9,
         Codec::Av1 => AV_CODEC_ID_AV1,
+        Codec::Hap(_) => AV_CODEC_ID_HAP,
         Codec::Other(_) => AV_CODEC_ID_NONE,
     }
 }

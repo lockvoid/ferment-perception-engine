@@ -75,18 +75,11 @@ impl AudioIo for LibavAudioIo {
 struct CodecContext(*mut ffi::AVCodecContext);
 
 impl CodecContext {
-    fn audio_decoder(
-        parameters: &ffmpeg_next::codec::Parameters,
-        time_base: ffmpeg_next::Rational,
-    ) -> Result<Self> {
-        // SAFETY: parameters owns a live codecpar; decoder is static or null.
-        let codec_id = unsafe { (*parameters.as_ptr()).codec_id };
-        let decoder = unsafe { ffi::avcodec_find_decoder(codec_id) };
-        if decoder.is_null() {
-            return Err(VideoError::UnsupportedCodec(format!(
-                "no audio decoder for {codec_id:?}"
-            )));
-        }
+    fn audio_decoder(stream: &ffmpeg_next::Stream<'_>) -> Result<Self> {
+        let parameters = stream.parameters();
+        let time_base = stream.time_base();
+        // SAFETY: the decoder registry owns a static descriptor.
+        let decoder = unsafe { super::policy::decoder(stream, false)?.as_ptr() };
         // SAFETY: allocates a new context; RAII releases it on every error.
         let raw = unsafe { ffi::avcodec_alloc_context3(decoder) };
         if raw.is_null() {
@@ -122,8 +115,7 @@ impl Drop for CodecContext {
     }
 }
 
-/// A resampler into interleaved `f32`, which is the only layout
-/// [`PcmAudioFrame`] has.
+/// An owned `SwrContext`.
 struct Resampler(*mut ffi::SwrContext);
 
 impl Drop for Resampler {
@@ -133,37 +125,153 @@ impl Drop for Resampler {
     }
 }
 
-impl Resampler {
+/// The shape of the samples in one decoded frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SampleShape {
+    channels: i32,
+    format: i32,
+    rate: i32,
+}
+
+/// Decoded frames into interleaved `f32`, the only layout [`PcmAudioFrame`]
+/// has, at the rate and channel count the session promised.
+struct FrameConverter {
+    resampler: Resampler,
+    /// The frames this was built for. Any other shape needs a new one.
+    input: SampleShape,
+    channels: u16,
+    rate: u32,
+}
+
+/// Far above any codec's frame, even after raising its rate.
+const MAX_CONVERTED_SAMPLES: i32 = 1 << 24;
+
+impl FrameConverter {
     /// # Safety
     ///
     /// `frame` must be a live decoded audio frame.
-    unsafe fn convert_to_interleaved_f32(
-        &mut self,
+    unsafe fn new(
         frame: *const ffi::AVFrame,
-        channels: usize,
-    ) -> Result<Vec<f32>> {
-        // SAFETY: the caller guarantees a live frame.
-        let samples = unsafe { (*frame).nb_samples };
-        if samples <= 0 {
-            return Ok(Vec::new());
+        input: SampleShape,
+        channels: u16,
+        rate: u32,
+    ) -> Result<Self> {
+        let refused = |error: VideoError| {
+            VideoError::InvalidData(format!(
+                "audio frame of {} channels at {} Hz cannot become {channels} channels at {rate} Hz: {error}",
+                input.channels, input.rate
+            ))
+        };
+        if !(0..ffi::AVSampleFormat::AV_SAMPLE_FMT_NB as i32).contains(&input.format) {
+            return Err(VideoError::InvalidData(format!(
+                "unknown audio sample format {}",
+                input.format
+            )));
         }
-        let mut output = vec![0f32; samples as usize * channels];
-        let pointer = output.as_mut_ptr().cast::<u8>();
-        // SAFETY: the context is configured for this frame's layout; the
-        // output buffer holds exactly `samples * channels` f32.
-        let written = unsafe {
-            ffi::swr_convert(
-                self.0,
-                (&raw const pointer).cast_mut(),
-                samples,
-                (*frame).extended_data as *const *const u8,
-                samples,
+        // SAFETY: the bindings name every value below AV_SAMPLE_FMT_NB.
+        let format = unsafe { std::mem::transmute::<i32, ffi::AVSampleFormat>(input.format) };
+        // SAFETY: the caller's live frame. Both layouts are only read below,
+        // and libswresample copies them.
+        let source = unsafe { &raw const (*frame).ch_layout };
+        // SAFETY: a zeroed layout is the documented input to the default
+        // initializer, which allocates nothing.
+        let mut default: ffi::AVChannelLayout = unsafe { std::mem::zeroed() };
+        // A frame that already has the promised channels keeps their order.
+        let target = if input.channels == i32::from(channels) {
+            source
+        } else {
+            unsafe { ffi::av_channel_layout_default(&mut default, i32::from(channels)) };
+            &raw const default
+        };
+        let mut raw: *mut ffi::SwrContext = std::ptr::null_mut();
+        // SAFETY: a valid out-pointer and two valid layouts.
+        let status = unsafe {
+            ffi::swr_alloc_set_opts2(
+                &mut raw,
+                target,
+                ffi::AVSampleFormat::AV_SAMPLE_FMT_FLT,
+                rate as i32,
+                source,
+                format,
+                input.rate,
+                0,
+                std::ptr::null_mut(),
             )
         };
-        let written = check_av("swr_convert", written)?;
+        let resampler = Resampler(raw);
+        check_av("swr_alloc_set_opts2", status).map_err(refused)?;
+        // SAFETY: just configured.
+        check_av("swr_init", unsafe { ffi::swr_init(resampler.0) }).map_err(refused)?;
+        Ok(Self {
+            resampler,
+            input,
+            channels,
+            rate,
+        })
+    }
+
+    /// # Safety
+    ///
+    /// `frame` must be a live decoded frame of the shape in `self.input`.
+    unsafe fn convert(&mut self, frame: *const ffi::AVFrame) -> Result<Vec<f32>> {
+        // SAFETY: the caller guarantees a live frame of the configured shape.
+        unsafe {
+            self.run(
+                (*frame).extended_data as *const *const u8,
+                (*frame).nb_samples,
+            )
+        }
+    }
+
+    /// The samples a rate conversion still holds. Without one there are none.
+    fn finish(mut self) -> Result<Vec<f32>> {
+        if self.input.rate == self.rate as i32 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: a null input is the documented flush.
+        unsafe { self.run(std::ptr::null(), 0) }
+    }
+
+    /// # Safety
+    ///
+    /// `input` is null, or holds `samples` samples per channel in the shape
+    /// in `self.input`.
+    unsafe fn run(&mut self, input: *const *const u8, samples: i32) -> Result<Vec<f32>> {
+        // SAFETY: an initialized context; an upper bound, no conversion.
+        let capacity = check_av("swr_get_out_samples", unsafe {
+            ffi::swr_get_out_samples(self.resampler.0, samples)
+        })?;
+        if capacity > MAX_CONVERTED_SAMPLES {
+            return Err(VideoError::InvalidData(format!(
+                "audio frame would become {capacity} samples"
+            )));
+        }
+        if capacity == 0 {
+            return Ok(Vec::new());
+        }
+        let channels = usize::from(self.channels);
+        let mut output = vec![0f32; capacity as usize * channels];
+        let pointer = output.as_mut_ptr().cast::<u8>();
+        // SAFETY: the context writes `self.channels` interleaved f32, and the
+        // buffer holds `capacity` of those; the caller vouches for the input.
+        let written = check_av("swr_convert", unsafe {
+            ffi::swr_convert(
+                self.resampler.0,
+                (&raw const pointer).cast_mut(),
+                capacity,
+                input,
+                samples,
+            )
+        })?;
         output.truncate(written as usize * channels);
         Ok(output)
     }
+}
+
+/// Sample positions come from the file, so none of their sums may be assumed
+/// to fit.
+fn position(value: Option<i64>) -> Result<i64> {
+    value.ok_or_else(|| VideoError::InvalidData("audio timestamp overflow".into()))
 }
 
 // -------------------------------------------------------------------------
@@ -172,12 +280,12 @@ impl Resampler {
 struct LibavAudioDecoder {
     input: super::input::Input,
     codec: CodecContext,
-    /// Built from the first decoded FRAME, not from the codec context at open
-    /// time. Several decoders — AAC among them — do not settle `sample_fmt`
-    /// until they have decoded something, so a resampler configured at open
-    /// can be reading a format the frames are not in, and silently converts
-    /// noise.
-    resampler: Option<Resampler>,
+    /// Built from a decoded FRAME, not from the codec context at open time,
+    /// and again whenever a frame has another shape. Several decoders — AAC
+    /// among them — do not settle `sample_fmt` until they have decoded
+    /// something, and an MP3 or FLAC may change its channel count half way.
+    /// The output is always this session's `channels` and `sample_rate`.
+    converter: Option<FrameConverter>,
     stream_index: usize,
     time_base: TimeBase,
     sample_rate: u32,
@@ -220,8 +328,10 @@ impl std::fmt::Debug for LibavAudioDecoder {
 
 impl LibavAudioDecoder {
     fn open(source: &Path, stream_index: u32) -> Result<Self> {
-        let input = super::input::Input::path(source)?;
-        Self::from_input(input, stream_index, probe::probe(source)?)
+        let mut input = super::input::Input::path(source)?;
+        let metadata = probe::describe(&mut input);
+        input.check()?;
+        Self::from_input(input.reopen()?, stream_index, metadata?)
     }
 
     fn from_input(
@@ -246,7 +356,7 @@ impl LibavAudioDecoder {
             i64::from(stream.time_base().denominator()),
         )?;
 
-        let context = CodecContext::audio_decoder(&parameters, stream.time_base())?;
+        let context = CodecContext::audio_decoder(&stream)?;
 
         // SAFETY: the context is open, so its layout fields are settled.
         let (sample_rate, channels) = unsafe {
@@ -288,7 +398,7 @@ impl LibavAudioDecoder {
         Ok(Self {
             input,
             codec: context,
-            resampler: None,
+            converter: None,
             stream_index: stream_index as usize,
             time_base,
             sample_rate,
@@ -326,41 +436,49 @@ impl LibavAudioDecoder {
         declared.max(frames * warmup)
     }
 
-    /// A resampler matching this frame's own layout, built once.
+    /// One decoded frame as the promised samples, behind whatever a converter
+    /// for the previous shape still held.
     ///
     /// # Safety
     ///
     /// `frame` must be a live decoded audio frame.
-    unsafe fn resampler_for(&mut self, frame: *const ffi::AVFrame) -> Result<&mut Resampler> {
-        if self.resampler.is_none() {
-            // SAFETY: the caller guarantees a live frame.
-            let (layout, format, rate) =
-                unsafe { ((*frame).ch_layout, (*frame).format, (*frame).sample_rate) };
-            let format = unsafe { std::mem::transmute::<i32, ffi::AVSampleFormat>(format) };
-            let mut raw: *mut ffi::SwrContext = std::ptr::null_mut();
-            // Rate and layout unchanged, format forced to interleaved f32:
-            // this is a format conversion, NOT a resample. `PcmAudioFrame` is
-            // at the source rate by definition.
-            // SAFETY: a valid out-pointer and a layout taken from the frame.
-            check_av("swr_alloc_set_opts2", unsafe {
-                ffi::swr_alloc_set_opts2(
-                    &mut raw,
-                    &layout,
-                    ffi::AVSampleFormat::AV_SAMPLE_FMT_FLT,
-                    rate,
-                    &layout,
-                    format,
-                    rate,
-                    0,
-                    std::ptr::null_mut(),
-                )
-            })?;
-            let resampler = Resampler(raw);
-            // SAFETY: just configured.
-            check_av("swr_init", unsafe { ffi::swr_init(resampler.0) })?;
-            self.resampler = Some(resampler);
+    unsafe fn converted(&mut self, frame: *const ffi::AVFrame) -> Result<Vec<f32>> {
+        // SAFETY: the caller guarantees a live frame.
+        let (samples, shape) = unsafe {
+            (
+                (*frame).nb_samples,
+                SampleShape {
+                    channels: (*frame).ch_layout.nb_channels,
+                    format: (*frame).format,
+                    rate: (*frame).sample_rate,
+                },
+            )
+        };
+        if samples <= 0 {
+            return Ok(Vec::new());
         }
-        Ok(self.resampler.as_mut().expect("just stored"))
+        let mut output = Vec::new();
+        if self.converter.as_ref().is_none_or(|c| c.input != shape) {
+            output = self.held_samples()?;
+            // SAFETY: the same live frame.
+            self.converter = Some(unsafe {
+                FrameConverter::new(frame, shape, self.channels, self.sample_rate)?
+            });
+        }
+        let converter = self.converter.as_mut().expect("just stored");
+        // SAFETY: the converter was built for this frame's shape.
+        let converted = unsafe { converter.convert(frame)? };
+        if output.is_empty() {
+            return Ok(converted);
+        }
+        output.extend_from_slice(&converted);
+        Ok(output)
+    }
+
+    fn held_samples(&mut self) -> Result<Vec<f32>> {
+        self.converter
+            .take()
+            .map_or_else(|| Ok(Vec::new()), FrameConverter::finish)
     }
 
     fn feed(&mut self) -> Result<()> {
@@ -442,12 +560,13 @@ impl AudioDecodeSession for LibavAudioDecoder {
                 .streams()
                 .find(|s| s.index() == self.stream_index)
                 .ok_or_else(|| VideoError::InvalidData("Audio stream disappeared".into()))?;
-            self.codec = CodecContext::audio_decoder(&stream.parameters(), stream.time_base())?;
-            self.resampler = None;
+            self.codec = CodecContext::audio_decoder(&stream)?;
         } else {
             // SAFETY: live and open.
             unsafe { ffi::avcodec_flush_buffers(self.codec.0) };
         }
+        // A rate conversion holds samples from before the seek.
+        self.converter = None;
         self.seek_target = Some(target_sample);
         self.next_start = None;
         self.draining = false;
@@ -470,36 +589,34 @@ impl AudioDecodeSession for LibavAudioDecoder {
                 self.feed()?;
                 continue;
             }
-            if status == ffi::AVERROR_EOF {
+            let ended = status == ffi::AVERROR_EOF;
+            let (samples, pts) = if ended {
                 self.finished = true;
-                return Ok(None);
-            }
-            check_av("avcodec_receive_frame", status)?;
-
-            // SAFETY: a live decoded frame.
-            let samples = unsafe {
-                let raw = frame.as_ptr();
-                self.resampler_for(raw)?
-                    .convert_to_interleaved_f32(raw, channels)?
+                (self.held_samples()?, ffi::AV_NOPTS_VALUE)
+            } else {
+                check_av("avcodec_receive_frame", status)?;
+                // SAFETY: a live decoded frame.
+                unsafe { (self.converted(frame.as_ptr())?, (*frame.as_ptr()).pts) }
             };
             if samples.is_empty() {
+                if ended {
+                    return Ok(None);
+                }
                 continue;
             }
             let frame_samples = (samples.len() / channels) as i64;
 
-            // SAFETY: a plain field of a live frame.
-            let pts = unsafe { (*frame.as_ptr()).pts };
             let start = match self.next_start {
                 Some(running) => running,
                 None if pts == ffi::AV_NOPTS_VALUE => 0,
                 None => MediaTime::new(pts, self.time_base).rescale(rate_base).value,
             };
-            self.next_start = Some(start + frame_samples);
+            let end = position(start.checked_add(frame_samples))?;
+            self.next_start = Some(end);
 
             let mut from = 0;
             let mut presentation_start = start;
             if let Some(target) = self.seek_target {
-                let end = start + frame_samples;
                 if end <= target {
                     continue;
                 }
@@ -508,7 +625,7 @@ impl AudioDecodeSession for LibavAudioDecoder {
                     // Land exactly on the requested sample, then apply the
                     // same terminal trim as a sequential read. Returning here
                     // used to leak padding after a seek into the final frame.
-                    from = ((target - start) as usize) * channels;
+                    from = position(target.checked_sub(start))? as usize * channels;
                     presentation_start = target;
                 }
             }
@@ -516,8 +633,8 @@ impl AudioDecodeSession for LibavAudioDecoder {
             // when the same coded frame straddles both the seek and the end.
             let to = match self.audible_limit {
                 Some(limit) if presentation_start >= limit => return Ok(None),
-                Some(limit) if start + frame_samples > limit => {
-                    ((limit - start) as usize) * channels
+                Some(limit) if end > limit => {
+                    position(limit.checked_sub(start))? as usize * channels
                 }
                 _ => samples.len(),
             };
@@ -837,5 +954,21 @@ impl AudioEncodeSession for LibavAudioEncoder {
                 audible_samples: Some(audible),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_past_the_last_timestamp_is_invalid_data() {
+        assert_eq!(position(5i64.checked_add(3)).unwrap(), 8);
+        for overflow in [i64::MAX.checked_add(1_152), 1i64.checked_sub(i64::MIN)] {
+            assert!(matches!(
+                position(overflow),
+                Err(VideoError::InvalidData(_))
+            ));
+        }
     }
 }

@@ -402,7 +402,7 @@ impl ThumbnailGeometry {
         };
         // Bound readback by the requested thumbnail. Do not download/rotate a
         // full-resolution movie picture merely to emit one small strip cell.
-        let small = frame.scaled_cpu_rgb(width, height).map_err(media_error)?;
+        let small = frame.thumbnail_rgb(width, height).map_err(media_error)?;
         if self.clockwise_turns == 0 {
             return Ok(small);
         }

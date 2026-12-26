@@ -14,10 +14,10 @@
 
 use std::path::Path;
 
-use ffmpeg_next::codec::packet::traits::{Mut as PacketMut, Ref as PacketRef};
+use ffmpeg_next::codec::packet::traits::Ref as PacketRef;
 use ffmpeg_next::ffi;
 
-use super::{check_av, init, probe};
+use super::{init, probe};
 use crate::{EncodedPacket, MediaInfo, MediaTime, Packetization, Result, TimeBase, VideoError};
 
 /// One stream's packets, in demux order, from an open `AVFormatContext`.
@@ -81,6 +81,21 @@ impl PacketReader {
         &self.info
     }
 
+    /// Keep codec-specific stream details local to the native decoder.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn video_parameters(&self) -> Result<ffmpeg_next::codec::Parameters> {
+        let stream = self
+            .input
+            .stream(self.stream_index as usize)
+            .ok_or_else(|| VideoError::InvalidData("video stream disappeared".into()))?;
+        if super::policy::has_webm_alpha(&stream) {
+            return Err(VideoError::UnsupportedCodec(
+                "VideoToolbox cannot preserve WebM alpha".into(),
+            ));
+        }
+        Ok(stream.parameters())
+    }
+
     /// The next packet belonging to this reader's stream, or `None` at end of
     /// file. Packets for other streams are skipped here rather than handed up.
     pub fn next_packet(&mut self) -> Result<Option<EncodedPacket>> {
@@ -92,44 +107,17 @@ impl PacketReader {
     /// but edit-list preroll/tail samples must not become displayed frames.
     /// The boolean is libav's AV_PKT_FLAG_DISCARD, not a seek-time guess.
     pub fn next_packet_with_discard(&mut self) -> Result<Option<(EncodedPacket, bool)>> {
-        self.input.check()?;
-        loop {
-            // A skipped stream's packet must be unreferenced before another
-            // av_read_frame overwrites it. The existing Packet Drop owns that.
-            let mut packet = ffmpeg_next::codec::packet::Packet::empty();
-            // SAFETY: both pointers are live for the call.
-            let status =
-                unsafe { ffi::av_read_frame(self.input.as_mut_ptr(), packet.as_mut_ptr()) };
-            self.input.check()?;
-            if status == ffi::AVERROR_EOF {
-                return Ok(None);
-            }
-            check_av("av_read_frame", status)?;
-            if packet.stream() != self.stream_index as usize {
-                continue;
-            }
-            return Ok(Some(self.convert(&packet)));
-        }
+        Ok(self
+            .input
+            .read_packet(self.stream_index as usize)?
+            .map(|packet| self.convert(&packet)))
     }
 
-    /// Seek to the sync sample at or before `target`.
-    ///
-    /// Returns where the demuxer actually landed, which is the caller's cue
-    /// for how much decoded output to discard — `AVSEEK_FLAG_BACKWARD` lands
-    /// on a keyframe, and that is the only place a decoder can start.
+    /// Seek to a sync sample at or before the target and return the exact
+    /// target in stream ticks. The reader may see earlier reference pictures.
     pub fn seek(&mut self, target: MediaTime) -> Result<MediaTime> {
-        self.input.check()?;
         let target = target.rescale(self.time_base);
-        // SAFETY: the context is live and the stream index is one of its own.
-        check_av("av_seek_frame", unsafe {
-            ffi::av_seek_frame(
-                self.input.as_mut_ptr(),
-                self.stream_index as i32,
-                target.value,
-                ffi::AVSEEK_FLAG_BACKWARD,
-            )
-        })?;
-        self.input.check()?;
+        self.input.seek_video(self.stream_index as usize, target)?;
         Ok(target)
     }
 
@@ -152,6 +140,12 @@ impl PacketReader {
             raw.flags & ffi::AV_PKT_FLAG_DISCARD != 0,
         )
     }
+}
+
+pub(super) fn discarded(packet: &ffmpeg_next::Packet) -> bool {
+    // SAFETY: the packet owns its header for this borrow. The safe flags
+    // accessor masks out the discard flag on an edit-list preroll sample.
+    unsafe { (*packet.as_ptr()).flags & ffi::AV_PKT_FLAG_DISCARD != 0 }
 }
 
 #[cfg(test)]

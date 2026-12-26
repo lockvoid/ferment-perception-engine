@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Invoked on the host or in the cross-build image, from a private work tree.
+set -euo pipefail
+
+target="$1" source="$2" cache="$3" output="$4"
+shift 4
+scripts="$(cd "$(dirname "$0")" && pwd)"
+jobs="${FFMPEG_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)}"
+nm="nm"
+deps="$PWD/deps"
+if [[ "$target" == *-linux-android ]]; then
+    for flag; do
+        if [[ "$flag" == --nm=* ]]; then nm="${flag#--nm=}"; fi
+    done
+else
+    if [[ "$target" == *-windows-* ]]; then
+        deps=/usr/x86_64-w64-mingw32
+        nm=x86_64-w64-mingw32-nm
+    fi
+    mkdir -p src
+    (cd src && bash "$scripts/ffmpeg-libraries" "$target" "$cache" "$deps" "$output/licenses" "$jobs")
+    export PKG_CONFIG_LIBDIR="$deps/lib/pkgconfig"
+    unset PKG_CONFIG_PATH
+    # configure embeds the arguments in the library. Keep checkout paths out.
+    if [[ "$target" != *-windows-* ]]; then deps=../deps; fi
+    set -- "$@" "--extra-cflags=-I$deps/include" "--extra-ldflags=-L$deps/lib"
+fi
+
+mkdir build
+cd build
+"$source/configure" --prefix=/ "$@"
+if grep -Eq '^CONFIG_(GPL|NONFREE|VERSION3)=yes' ffbuild/config.mak ||
+   ! grep -q '^#define FFMPEG_LICENSE "LGPL version 2.1 or later"' config.h; then
+    echo "provision-ffmpeg: refusing a build outside LGPL 2.1" >&2
+    exit 1
+fi
+make -j"$jobs"
+check=("${PYTHON:-python3}" -I "$scripts/check-ffmpeg.py" --source "$source" --nm "$nm")
+if [[ "$target" == *-linux-android ]]; then
+    "${check[@]}" --headers-only
+else
+    "${check[@]}" --expected "$scripts/ffmpeg-components/$target.txt"
+    cp components.txt "$output/"
+    if [[ "$target" == *-windows-* ]]; then
+        # The Windows libraries link the MinGW runtime, winpthreads, libgcc,
+        # libstdc++ and zlib statically. Ship their notices and the versions.
+        cp /usr/share/doc/mingw-w64-x86-64-dev/copyright "$output/licenses/mingw-w64-COPYRIGHT"
+        cp /usr/share/doc/gcc-mingw-w64-base/copyright "$output/licenses/gcc-runtime-COPYRIGHT"
+        cp /usr/share/doc/libz-mingw-w64-dev/copyright "$output/licenses/zlib-COPYRIGHT"
+        dpkg-query -W -f='${Package} ${Version}\n' mingw-w64-x86-64-dev mingw-w64-common \
+            gcc-mingw-w64-base gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix \
+            libz-mingw-w64-dev >"$output/licenses/toolchain-packages.txt"
+    fi
+    cp "$source/COPYING.LGPLv2.1" "$output/licenses/FFmpeg-LGPL-2.1"
+fi
+make install DESTDIR="$output"
+if [[ "$target" == *-linux-gnu ]]; then
+    # Each shared object must resolve its own siblings after relocation.
+    for lib in "$output"/lib/*.so.*; do
+        if [[ ! -L "$lib" ]]; then patchelf --set-rpath "\$ORIGIN" "$lib"; fi
+    done
+    patchelf --set-rpath "\$ORIGIN/../lib" "$output/bin/ffmpeg" "$output/bin/ffprobe"
+    "$output/bin/ffmpeg" -version
+    "$output/bin/ffprobe" -version
+fi

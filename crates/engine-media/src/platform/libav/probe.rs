@@ -15,12 +15,31 @@ mod nut;
 
 use ffmpeg_next::ffi;
 
-use super::{check_av, init};
 use crate::{
     AudioTiming, Codec, ColorInfo, ColorMatrix, ColorPrimaries, ColorRange, ContainerFormat,
     DecoderConfiguration, MAX_ARTWORK_BYTES, MediaInfo, MediaKind, MediaTags, MediaTime,
     ProResProfile, Result, StreamInfo, TimeBase, TransferCharacteristic, VideoError,
 };
+
+/// A C enum field as the integer libav stored. Colour codes come straight
+/// from the bitstream, and the bindings' Rust enums do not name every value:
+/// loading an unnamed one is undefined behaviour.
+macro_rules! c_enum {
+    ($raw:expr, $field:ident) => {
+        // SAFETY: a field of a live struct, four bytes wide in the C ABI.
+        unsafe { std::ptr::addr_of!((*$raw).$field).cast::<i32>().read() }
+    };
+}
+
+/// `match` over an integer by the bindings' names for its known values.
+macro_rules! named_code {
+    ($code:expr, { $($name:path => $value:expr,)+ }, $other:expr) => {
+        match $code {
+            $(code if code == $name as i32 => $value,)+
+            code => $other(code),
+        }
+    };
+}
 
 /// Open `source` with libavformat and describe it.
 ///
@@ -28,10 +47,10 @@ use crate::{
 /// stream has no frame rate and an MP4's `codecpar` may be missing the
 /// extradata every decoder configuration is parsed from.
 pub fn probe(source: &Path) -> Result<MediaInfo> {
-    init()?;
-    let mut input =
-        ffmpeg_next::format::input(source).map_err(|error| map_open_error(source, error))?;
-    describe(&mut input)
+    let mut input = super::input::Input::path(source)?;
+    let info = describe(&mut input);
+    input.check()?;
+    info
 }
 
 /// Probe a verified seekable stream on a worker, without opening any pathname.
@@ -43,6 +62,8 @@ pub fn probe_stream(source: Box<dyn crate::MediaInput>) -> Result<MediaInfo> {
 }
 
 pub(super) fn describe(input: &mut ffmpeg_next::format::context::Input) -> Result<MediaInfo> {
+    let dxv = dxv_formats(input)?;
+    let dv_order = dv_field_order(input)?;
     let priming = priming_per_stream(input);
 
     // SAFETY: `iformat` is set for the lifetime of an opened input context.
@@ -56,6 +77,10 @@ pub(super) fn describe(input: &mut ffmpeg_next::format::context::Input) -> Resul
         cstr_to_string((*format).name).unwrap_or_default()
     };
 
+    let still = matches!(
+        format_name.as_str(),
+        "gif" | "apng" | "webp_anim" | "webp_pipe"
+    ) && single_picture(input)?;
     let mut container_duration = duration_of(input.duration(), AV_TIME_BASE_Q);
     let extents = if format_name == "nut" {
         nut::durations(input)?
@@ -77,6 +102,16 @@ pub(super) fn describe(input: &mut ffmpeg_next::format::context::Input) -> Resul
             let priming = priming.get(&stream.index()).copied().unwrap_or_default();
             let mut info =
                 stream_info(&stream, container_duration, duration_is_estimated, priming)?;
+            info.still = still && info.kind == MediaKind::Video;
+            if let Some(&layout) = dxv.get(&stream.index()) {
+                info.dxv = Some(layout);
+                info.has_alpha = layout.has_alpha();
+            }
+            if let Some((index, order)) = dv_order
+                && index == stream.index()
+            {
+                info.field_order = order;
+            }
             if let Some(duration) = extents.get(&stream.index()) {
                 info.duration = Some(*duration);
             }
@@ -101,26 +136,201 @@ pub(super) fn describe(input: &mut ffmpeg_next::format::context::Input) -> Resul
     })
 }
 
+// DXV and DXV with alpha share a codec id and container tag. The first
+// four bytes of a DXV 3 packet distinguish their texture layouts.
+fn dxv_formats(
+    input: &mut ffmpeg_next::format::context::Input,
+) -> Result<std::collections::HashMap<usize, crate::DxvFormat>> {
+    let mut pending = input
+        .streams()
+        .filter(|s| s.parameters().id() == ffmpeg_next::codec::Id::DXV)
+        .map(|s| s.index())
+        .collect::<std::collections::HashSet<_>>();
+    let mut layouts = std::collections::HashMap::new();
+    if pending.is_empty() {
+        return Ok(layouts);
+    }
+    // Bound the probe even when an interleaved track starts very late.
+    for _ in 0..256 {
+        let mut packet = ffmpeg_next::Packet::empty();
+        match packet.read(input) {
+            Ok(()) => {}
+            Err(ffmpeg_next::Error::Eof) => break,
+            Err(error) => return Err(VideoError::Demux(format!("dxv: {error}"))),
+        }
+        if pending.remove(&packet.stream())
+            && let Some(tag) = packet.data().and_then(|p| p.first_chunk::<4>())
+        {
+            // DXV stores the fourcc as a little-endian integer whose
+            // most significant byte is the first printable letter.
+            let mut tag = *tag;
+            tag.reverse();
+            if tag == *b"DXD4" {
+                return Err(VideoError::UnsupportedCodec("DXD4".into()));
+            }
+            // Legacy packets encode a 24-bit size and a format byte.
+            if let Some(layout) = crate::DxvFormat::from_tag(tag).or_else(|| {
+                if tag[0] & 0x40 != 0 {
+                    Some(crate::DxvFormat::Dxt5)
+                } else if tag[0] & 0x20 != 0 || tag[0] & 15 == 2 {
+                    Some(crate::DxvFormat::Dxt1)
+                } else {
+                    None
+                }
+            }) {
+                layouts.insert(packet.stream(), layout);
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+    }
+    // Restore the head before reading audio priming in an interleaved MOV.
+    input
+        .seek(0, ..1)
+        .map_err(|e| VideoError::Demux(format!("dxv: {e}")))?;
+    Ok(layouts)
+}
+
+// Animation demuxers emit one packet per picture. A header frame count may be
+// missing, and a duration cannot distinguish one long picture from two.
+fn single_picture(input: &mut ffmpeg_next::format::context::Input) -> Result<bool> {
+    for seen in 0..2 {
+        match ffmpeg_next::Packet::empty().read(input) {
+            Ok(()) => {}
+            Err(ffmpeg_next::Error::Eof) => return Ok(seen == 1),
+            Err(error) => return Err(VideoError::Demux(format!("animation: {error}"))),
+        }
+    }
+    Ok(false)
+}
+
+// DV stores the field signal in the video control pack. The DV demuxer
+// leaves codecpar.field_order unknown, even for an interlaced PAL tape.
+fn dv_field_order(
+    input: &mut ffmpeg_next::format::context::Input,
+) -> Result<Option<(usize, crate::FieldOrder)>> {
+    use crate::FieldOrder;
+    use ffmpeg_next::{codec, frame};
+    let Some(stream) = input.streams().find(|stream| {
+        let parameters = stream.parameters();
+        // SAFETY: the stream retains its live parameters.
+        let raw = unsafe { &*parameters.as_ptr() };
+        raw.codec_id == ffi::AVCodecID::AV_CODEC_ID_DVVIDEO
+            && c_enum!(raw, field_order) == ffi::AVFieldOrder::AV_FIELD_UNKNOWN as i32
+    }) else {
+        return Ok(None);
+    };
+    let index = stream.index();
+    let codec = super::policy::decoder(&stream, false)?;
+    let error = |e| VideoError::Demux(format!("DV probe: {e}"));
+    let mut decoder = codec::context::Context::from_parameters(stream.parameters())
+        .and_then(|ctx| ctx.decoder().open_as(codec)?.video())
+        .map_err(error)?;
+    // DV is intra-only. Bound work if the track starts late or has no data.
+    for _ in 0..64 {
+        let mut packet = ffmpeg_next::Packet::empty();
+        match packet.read(input) {
+            Ok(()) if packet.stream() == index => {}
+            Ok(()) => continue,
+            Err(ffmpeg_next::Error::Eof) => break,
+            Err(e) => return Err(error(e)),
+        }
+        let mut picture = frame::Video::empty();
+        decoder.send_packet(&packet).map_err(error)?;
+        decoder.receive_frame(&mut picture).map_err(error)?;
+        let order = if !picture.is_interlaced() {
+            FieldOrder::Progressive
+        } else if picture.is_top_first() {
+            FieldOrder::TopFirst
+        } else {
+            FieldOrder::BottomFirst
+        };
+        return Ok(Some((index, order)));
+    }
+    Ok(None)
+}
+
+fn field_order(order: i32) -> crate::FieldOrder {
+    use crate::FieldOrder::*;
+    use ffi::AVFieldOrder::*;
+    named_code!(order, {
+        AV_FIELD_PROGRESSIVE => Progressive,
+        AV_FIELD_TT => TopFirst,
+        AV_FIELD_BB => BottomFirst,
+        AV_FIELD_TB => TopCodedBottomDisplayedFirst,
+        AV_FIELD_BT => BottomCodedTopDisplayedFirst,
+    }, |_| Unknown)
+}
+
+/// One entry of a libav dictionary. The demuxers store whatever bytes the
+/// file holds, and `ffmpeg-next` calls them a `str` without looking.
+///
+/// # Safety
+///
+/// `dictionary` is null or live.
+unsafe fn tag(dictionary: *const ffi::AVDictionary, key: &CStr) -> Option<String> {
+    // SAFETY: a null dictionary is an empty one; the key is NUL-terminated.
+    let entry = unsafe { ffi::av_dict_get(dictionary, key.as_ptr(), std::ptr::null(), 0) };
+    // SAFETY: an entry owns two NUL-terminated strings.
+    (!entry.is_null()).then(|| unsafe { lossy((*entry).value) })
+}
+
+/// Every entry of a libav dictionary, in order.
+///
+/// # Safety
+///
+/// `dictionary` is null or live.
+pub(super) unsafe fn tags(dictionary: *const ffi::AVDictionary) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let mut entry: *const ffi::AVDictionaryEntry = std::ptr::null();
+    loop {
+        // SAFETY: the previous entry came from this same dictionary, and an
+        // empty key with this flag matches every entry.
+        entry = unsafe {
+            ffi::av_dict_get(dictionary, c"".as_ptr(), entry, ffi::AV_DICT_IGNORE_SUFFIX)
+        };
+        if entry.is_null() {
+            return entries;
+        }
+        // SAFETY: an entry owns two NUL-terminated strings.
+        entries.push(unsafe { (lossy((*entry).key), lossy((*entry).value)) });
+    }
+}
+
+/// # Safety
+///
+/// `text` is a live NUL-terminated string.
+unsafe fn lossy(text: *const std::ffi::c_char) -> String {
+    // SAFETY: the caller's promise.
+    unsafe { CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn stream_tag(stream: &ffmpeg_next::format::stream::Stream<'_>, key: &CStr) -> Option<String> {
+    // SAFETY: the open context owns the stream and its dictionary.
+    unsafe { tag((*stream.as_ptr()).metadata, key) }
+}
+
 /// The container's tags. Ogg and FLAC keep theirs on the audio stream.
 fn tags_of(input: &ffmpeg_next::format::context::Input) -> MediaTags {
-    let container = input.metadata();
-    let stream = input
+    let audio = input
         .streams()
         .find(|stream| stream.parameters().medium() == ffmpeg_next::media::Type::Audio);
-    let audio = stream.as_ref().map(|stream| stream.metadata());
-    let tag = |key: &str| {
-        container
-            .get(key)
-            .or_else(|| audio.as_ref().and_then(|tags| tags.get(key)))
-            .and_then(shown_tag)
+    let shown = |key: &CStr| {
+        // SAFETY: the open context owns its dictionary.
+        unsafe { tag((*input.as_ptr()).metadata, key) }
+            .or_else(|| audio.as_ref().and_then(|stream| stream_tag(stream, key)))
+            .and_then(|value| shown_tag(&value))
     };
     MediaTags {
-        title: tag("title"),
-        artist: tag("artist"),
-        album: tag("album"),
-        album_artist: tag("album_artist"),
-        genre: tag("genre"),
-        date: tag("date"),
+        title: shown(c"title"),
+        artist: shown(c"artist"),
+        album: shown(c"album"),
+        album_artist: shown(c"album_artist"),
+        genre: shown(c"genre"),
+        date: shown(c"date"),
     }
 }
 
@@ -187,8 +397,27 @@ fn stream_info(
     } else {
         media_kind(raw.codec_type)
     };
-    let codec = codec_of(raw.codec_id, raw.profile);
     let is_video = kind == MediaKind::Video;
+    let codec_tag = raw.codec_tag.to_le_bytes();
+    let hap = is_video
+        .then(|| crate::HapFormat::from_tag(codec_tag))
+        .flatten();
+    let codec = hap
+        .map(Codec::Hap)
+        .unwrap_or_else(|| codec_of(raw.codec_id, raw.profile));
+    let dxv = is_video && raw.codec_id == ffi::AVCodecID::AV_CODEC_ID_DXV;
+    let flags = if is_video {
+        pixel_descriptor(raw.format).map_or(0, |d| d.flags)
+    } else {
+        0
+    };
+    let webm_alpha = matches!(codec, Codec::Vp8 | Codec::Vp9)
+        && stream_tag(stream, c"alpha_mode").as_deref() == Some("1");
+    let has_alpha = hap.map_or_else(
+        || webm_alpha || flags & ffi::AV_PIX_FMT_FLAG_ALPHA as u64 != 0,
+        crate::HapFormat::has_alpha,
+    );
+    let is_rgb = hap.is_some() || dxv || flags & ffi::AV_PIX_FMT_FLAG_RGB as u64 != 0;
     let is_audio = kind == MediaKind::Audio;
 
     // SAFETY: `extradata` is `extradata_size` readable bytes or null.
@@ -206,6 +435,13 @@ fn stream_info(
         .or_else(|| container_duration.map(|total| total.rescale(time_base)));
 
     Ok(StreamInfo {
+        codec_tag,
+        dxv: None,
+        has_alpha,
+        is_rgb,
+        all_keyframes: hap.is_some() || dxv,
+        still: false,
+        field_order: field_order(c_enum!(raw, field_order)),
         index: u32::try_from(stream.index()).unwrap_or(u32::MAX),
         kind,
         codec: codec.clone(),
@@ -282,7 +518,7 @@ fn prores_profile(profile: i32) -> ProResProfile {
     }
 }
 
-fn codec_name(id: ffi::AVCodecID) -> String {
+pub(super) fn codec_name(id: ffi::AVCodecID) -> String {
     // SAFETY: `avcodec_get_name` returns a static string for every id,
     // including unknown ones ("none").
     unsafe { cstr_to_string(ffi::avcodec_get_name(id)) }.unwrap_or_else(|| "unknown".into())
@@ -292,12 +528,18 @@ fn codec_name(id: ffi::AVCodecID) -> String {
 /// libavformat's guess at the lowest rate every timestamp is a multiple of.
 /// The average is the honest answer for a variable-rate file, so it wins, and
 /// the guess is only the fallback when the container declared nothing.
-fn frame_rate(stream: &ffmpeg_next::format::stream::Stream<'_>) -> Option<(u32, u32)> {
+pub(super) fn frame_rate(stream: &ffmpeg_next::format::stream::Stream<'_>) -> Option<(u32, u32)> {
     let positive = |rate: ffmpeg_next::Rational| {
         (rate.numerator() > 0 && rate.denominator() > 0)
             .then(|| (rate.numerator() as u32, rate.denominator() as u32))
     };
-    positive(stream.avg_frame_rate()).or_else(|| positive(stream.rate()))
+    // The raw DV demuxer sets avg_frame_rate to the 60 kHz time base's
+    // reciprocal. r_frame_rate follows the actual DV system (PAL/NTSC).
+    if stream.parameters().id() == ffmpeg_next::codec::Id::DVVIDEO {
+        positive(stream.rate()).or_else(|| positive(stream.avg_frame_rate()))
+    } else {
+        positive(stream.avg_frame_rate()).or_else(|| positive(stream.rate()))
+    }
 }
 
 /// The ISO-BMFF track matrix, from the stream's display-matrix side data.
@@ -322,64 +564,76 @@ fn display_matrix(stream: &ffmpeg_next::format::stream::Stream<'_>) -> Option<[i
 }
 
 fn language(stream: &ffmpeg_next::format::stream::Stream<'_>) -> Option<String> {
-    stream.metadata().get("language").map(str::to_owned)
+    stream_tag(stream, c"language")
 }
 
 pub(super) fn color_info(raw: &ffi::AVCodecParameters) -> ColorInfo {
+    use ffi::AVColorPrimaries::*;
+    use ffi::AVColorRange::*;
+    use ffi::AVColorSpace::*;
+    use ffi::AVColorTransferCharacteristic::*;
+    let dxv = raw.codec_id == ffi::AVCodecID::AV_CODEC_ID_DXV;
+    // NotchLC decodes to full-range YUVA with RGB signalling even when
+    // the MOV container describes a BT.709 matrix. Match libav's default
+    // YUV-to-RGB conversion for those pictures (known color-bar export).
+    let notchlc = raw.codec_id == ffi::AVCodecID::AV_CODEC_ID_NOTCHLC;
+    let range = named_code!(c_enum!(raw, color_range), {
+        AVCOL_RANGE_MPEG => ColorRange::Limited,
+        AVCOL_RANGE_JPEG => ColorRange::Full,
+        AVCOL_RANGE_UNSPECIFIED => ColorRange::Unspecified,
+    }, |code| u16::try_from(code).map_or(ColorRange::Unspecified, ColorRange::Other));
+    let primaries = named_code!(c_enum!(raw, color_primaries), {
+        AVCOL_PRI_BT709 => ColorPrimaries::Bt709,
+        AVCOL_PRI_BT470M => ColorPrimaries::Bt470M,
+        AVCOL_PRI_BT470BG => ColorPrimaries::Bt470Bg,
+        AVCOL_PRI_SMPTE170M => ColorPrimaries::Smpte170M,
+        AVCOL_PRI_SMPTE240M => ColorPrimaries::Smpte240M,
+        AVCOL_PRI_FILM => ColorPrimaries::Film,
+        AVCOL_PRI_BT2020 => ColorPrimaries::Bt2020,
+        AVCOL_PRI_SMPTE432 => ColorPrimaries::DisplayP3,
+        AVCOL_PRI_UNSPECIFIED => ColorPrimaries::Unspecified,
+    }, |code| {
+            u16::try_from(code).map_or(ColorPrimaries::Unspecified, ColorPrimaries::Other)
+        });
+    let transfer = named_code!(c_enum!(raw, color_trc), {
+        AVCOL_TRC_BT709 => TransferCharacteristic::Bt709,
+        AVCOL_TRC_SMPTE170M => TransferCharacteristic::Smpte170M,
+        AVCOL_TRC_LINEAR => TransferCharacteristic::Linear,
+        AVCOL_TRC_IEC61966_2_1 => TransferCharacteristic::Srgb,
+        AVCOL_TRC_BT2020_10 => TransferCharacteristic::Bt2020TenBit,
+        AVCOL_TRC_BT2020_12 => TransferCharacteristic::Bt2020TwelveBit,
+        AVCOL_TRC_SMPTE2084 => TransferCharacteristic::Pq,
+        AVCOL_TRC_ARIB_STD_B67 => TransferCharacteristic::Hlg,
+        AVCOL_TRC_UNSPECIFIED => TransferCharacteristic::Unspecified,
+    }, |code| {
+            u16::try_from(code)
+                .map_or(TransferCharacteristic::Unspecified, TransferCharacteristic::Other)
+        });
+    let matrix = named_code!(c_enum!(raw, color_space), {
+        AVCOL_SPC_RGB => ColorMatrix::Identity,
+        AVCOL_SPC_BT709 => ColorMatrix::Bt709,
+        AVCOL_SPC_FCC => ColorMatrix::Fcc,
+        AVCOL_SPC_BT470BG => ColorMatrix::Bt470Bg,
+        AVCOL_SPC_SMPTE170M => ColorMatrix::Smpte170M,
+        AVCOL_SPC_SMPTE240M => ColorMatrix::Smpte240M,
+        AVCOL_SPC_BT2020_NCL => ColorMatrix::Bt2020NonConstant,
+        AVCOL_SPC_BT2020_CL => ColorMatrix::Bt2020Constant,
+        AVCOL_SPC_UNSPECIFIED => ColorMatrix::Unspecified,
+    }, |code| u16::try_from(code).map_or(ColorMatrix::Unspecified, ColorMatrix::Other));
     ColorInfo {
-        range: match raw.color_range {
-            ffi::AVColorRange::AVCOL_RANGE_MPEG => ColorRange::Limited,
-            ffi::AVColorRange::AVCOL_RANGE_JPEG => ColorRange::Full,
-            ffi::AVColorRange::AVCOL_RANGE_UNSPECIFIED => ColorRange::Unspecified,
-            other => ColorRange::Other(other as u16),
+        range: if dxv || notchlc {
+            ColorRange::Full
+        } else {
+            range
         },
-        primaries: match raw.color_primaries {
-            ffi::AVColorPrimaries::AVCOL_PRI_BT709 => ColorPrimaries::Bt709,
-            ffi::AVColorPrimaries::AVCOL_PRI_BT470M => ColorPrimaries::Bt470M,
-            ffi::AVColorPrimaries::AVCOL_PRI_BT470BG => ColorPrimaries::Bt470Bg,
-            ffi::AVColorPrimaries::AVCOL_PRI_SMPTE170M => ColorPrimaries::Smpte170M,
-            ffi::AVColorPrimaries::AVCOL_PRI_SMPTE240M => ColorPrimaries::Smpte240M,
-            ffi::AVColorPrimaries::AVCOL_PRI_FILM => ColorPrimaries::Film,
-            ffi::AVColorPrimaries::AVCOL_PRI_BT2020 => ColorPrimaries::Bt2020,
-            ffi::AVColorPrimaries::AVCOL_PRI_SMPTE432 => ColorPrimaries::DisplayP3,
-            ffi::AVColorPrimaries::AVCOL_PRI_UNSPECIFIED => ColorPrimaries::Unspecified,
-            other => ColorPrimaries::Other(other as u16),
-        },
-        transfer: match raw.color_trc {
-            ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709 => TransferCharacteristic::Bt709,
-            ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE170M => {
-                TransferCharacteristic::Smpte170M
-            }
-            ffi::AVColorTransferCharacteristic::AVCOL_TRC_LINEAR => TransferCharacteristic::Linear,
-            ffi::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1 => {
-                TransferCharacteristic::Srgb
-            }
-            ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT2020_10 => {
-                TransferCharacteristic::Bt2020TenBit
-            }
-            ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT2020_12 => {
-                TransferCharacteristic::Bt2020TwelveBit
-            }
-            ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084 => TransferCharacteristic::Pq,
-            ffi::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67 => {
-                TransferCharacteristic::Hlg
-            }
-            ffi::AVColorTransferCharacteristic::AVCOL_TRC_UNSPECIFIED => {
-                TransferCharacteristic::Unspecified
-            }
-            other => TransferCharacteristic::Other(other as u16),
-        },
-        matrix: match raw.color_space {
-            ffi::AVColorSpace::AVCOL_SPC_RGB => ColorMatrix::Identity,
-            ffi::AVColorSpace::AVCOL_SPC_BT709 => ColorMatrix::Bt709,
-            ffi::AVColorSpace::AVCOL_SPC_FCC => ColorMatrix::Fcc,
-            ffi::AVColorSpace::AVCOL_SPC_BT470BG => ColorMatrix::Bt470Bg,
-            ffi::AVColorSpace::AVCOL_SPC_SMPTE170M => ColorMatrix::Smpte170M,
-            ffi::AVColorSpace::AVCOL_SPC_SMPTE240M => ColorMatrix::Smpte240M,
-            ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL => ColorMatrix::Bt2020NonConstant,
-            ffi::AVColorSpace::AVCOL_SPC_BT2020_CL => ColorMatrix::Bt2020Constant,
-            ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED => ColorMatrix::Unspecified,
-            other => ColorMatrix::Other(other as u16),
+        primaries,
+        transfer,
+        matrix: if dxv {
+            ColorMatrix::Identity
+        } else if notchlc {
+            ColorMatrix::Smpte170M
+        } else {
+            matrix
         },
         bits_per_channel: (raw.bits_per_raw_sample > 0)
             .then(|| u8::try_from(raw.bits_per_raw_sample).unwrap_or(u8::MAX))
@@ -395,6 +649,17 @@ pub(super) fn color_info(raw: &ffi::AVCodecParameters) -> ColorInfo {
 /// format, leaving bits_per_raw_sample unset. Do not cast an arbitrary C int
 /// to a Rust enum; enumerate libav's static descriptors at probe time instead.
 fn pixel_depth(format: i32) -> Option<u8> {
+    let descriptor = pixel_descriptor(format)?;
+    descriptor
+        .comp
+        .iter()
+        .take(usize::from(descriptor.nb_components))
+        .filter_map(|component| u8::try_from(component.depth).ok())
+        .filter(|depth| *depth > 0)
+        .max()
+}
+
+fn pixel_descriptor(format: i32) -> Option<&'static ffi::AVPixFmtDescriptor> {
     let mut descriptor = std::ptr::null();
     loop {
         // SAFETY: null starts the static table; subsequent pointers came from
@@ -405,14 +670,8 @@ fn pixel_depth(format: i32) -> Option<u8> {
         }
         // SAFETY: a live library descriptor returned above.
         if unsafe { ffi::av_pix_fmt_desc_get_id(descriptor) } as i32 == format {
-            let descriptor = unsafe { &*descriptor };
-            return descriptor
-                .comp
-                .iter()
-                .take(usize::from(descriptor.nb_components))
-                .filter_map(|component| u8::try_from(component.depth).ok())
-                .filter(|depth| *depth > 0)
-                .max();
+            // SAFETY: the iterator owns the immutable descriptor for life.
+            return Some(unsafe { &*descriptor });
         }
     }
 }
@@ -462,7 +721,7 @@ fn priming_per_stream(
     for (index, trailing) in trailing_from_tail(input, &audio) {
         priming.entry(index).or_default().trailing = trailing;
     }
-    // `packets()` left the read head wherever it stopped. Nothing below reads
+    // The scans left the read head wherever it stopped. Nothing below reads
     // packets, and the context is dropped at the end of `probe`.
     priming
 }
@@ -477,11 +736,19 @@ fn leading_from_head(
     const MAX_PACKETS: usize = 256;
     let mut found = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for (stream, packet) in input.packets().take(MAX_PACKETS) {
-        let index = stream.index();
+    for _ in 0..MAX_PACKETS {
+        let mut packet = ffmpeg_next::Packet::empty();
+        // Any error ends the look: a demuxer may repeat one without moving.
+        if packet.read(input).is_err() {
+            break;
+        }
+        let index = packet.stream();
         if !audio.contains(&index) || !seen.insert(index) {
             continue;
         }
+        let Some(stream) = input.stream(index) else {
+            continue;
+        };
         let leading = skip_samples(&packet).map_or(0, |(leading, _)| leading);
         // The packet's duration is in the stream's time base, which for an
         // audio stream is 1/sample_rate — so the tick count IS the sample
@@ -516,6 +783,9 @@ fn sample_time_base(stream: &ffmpeg_next::format::stream::Stream<'_>) -> TimeBas
 /// a second before the end instead and read out from there: bounded work, and
 /// the last packet of each stream is necessarily inside that window.
 ///
+/// The duration is the header's word, so the packet count is bounded as well:
+/// a long file that declares one second would otherwise be read to its end.
+///
 /// A file libavformat cannot seek, or one with no duration to seek relative
 /// to, simply reports no padding — the same answer as before this existed.
 fn trailing_from_tail(
@@ -523,6 +793,7 @@ fn trailing_from_tail(
     audio: &std::collections::HashSet<usize>,
 ) -> Vec<(usize, u32)> {
     const TAIL_WINDOW: i64 = ffi::AV_TIME_BASE as i64;
+    const MAX_PACKETS: usize = 4096;
     let duration = input.duration();
     if duration == ffi::AV_NOPTS_VALUE || duration <= 0 {
         return Vec::new();
@@ -533,8 +804,14 @@ fn trailing_from_tail(
     }
 
     let mut last: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
-    for (stream, packet) in input.packets() {
-        let index = stream.index();
+    for _ in 0..MAX_PACKETS {
+        let mut packet = ffmpeg_next::Packet::empty();
+        // Not only EOF: past its last packet the CAF demuxer reports invalid
+        // data on every call without consuming anything.
+        if packet.read(input).is_err() {
+            break;
+        }
+        let index = packet.stream();
         if !audio.contains(&index) {
             continue;
         }
@@ -677,33 +954,6 @@ unsafe fn cstr_to_string(pointer: *const std::ffi::c_char) -> Option<String> {
     Some(String::from_utf8_lossy(text.to_bytes()).into_owned())
 }
 
-/// A file libavformat refuses is not always a broken file — it is just as
-/// often a path that is not there. Keep the distinction the callers already
-/// make, and let everything else carry `av_strerror`'s words.
-fn map_open_error(source: &Path, error: ffmpeg_next::Error) -> VideoError {
-    if let ffmpeg_next::Error::Other { errno } = error
-        && errno == libc_enoent()
-    {
-        return VideoError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{} could not be opened", source.display()),
-        ));
-    }
-    match check_av("avformat_open_input", raw_code(error)) {
-        Ok(_) => VideoError::Demux(error.to_string()),
-        Err(mapped) => mapped,
-    }
-}
-
-fn raw_code(error: ffmpeg_next::Error) -> i32 {
-    // `Error`'s own `Into<c_int>` is the AVERROR code it was built from.
-    error.into()
-}
-
-fn libc_enoent() -> i32 {
-    2
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,5 +993,42 @@ mod tests {
         assert_eq!(prores_profile(3), ProResProfile::Hq);
         assert_eq!(prores_profile(5), ProResProfile::P4444Xq);
         assert_eq!(prores_profile(-99), ProResProfile::Unknown);
+    }
+
+    /// Every one of these codes is a byte a file may set to anything.
+    #[test]
+    fn codes_without_a_name_are_other_or_unspecified() {
+        // SAFETY: all-zero is a valid value of this plain C struct.
+        let mut raw: ffi::AVCodecParameters = unsafe { std::mem::zeroed() };
+        for (code, range, primaries, transfer, matrix) in [
+            (
+                200,
+                ColorRange::Other(200),
+                ColorPrimaries::Other(200),
+                TransferCharacteristic::Other(200),
+                ColorMatrix::Other(200),
+            ),
+            (
+                -1,
+                ColorRange::Unspecified,
+                ColorPrimaries::Unspecified,
+                TransferCharacteristic::Unspecified,
+                ColorMatrix::Unspecified,
+            ),
+        ] {
+            // SAFETY: four-byte fields of our own struct, as libav writes them.
+            unsafe {
+                (&raw mut raw.color_range).cast::<i32>().write(code);
+                (&raw mut raw.color_primaries).cast::<i32>().write(code);
+                (&raw mut raw.color_trc).cast::<i32>().write(code);
+                (&raw mut raw.color_space).cast::<i32>().write(code);
+            }
+            let color = color_info(&raw);
+            assert_eq!(color.range, range);
+            assert_eq!(color.primaries, primaries);
+            assert_eq!(color.transfer, transfer);
+            assert_eq!(color.matrix, matrix);
+            assert_eq!(field_order(code), crate::FieldOrder::Unknown);
+        }
     }
 }

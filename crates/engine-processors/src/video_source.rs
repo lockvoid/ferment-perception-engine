@@ -129,6 +129,7 @@ impl VideoSource {
                     stream.index,
                     DecodeOptions {
                         output_size,
+                        adapter: None,
                         acceleration: ferment_engine_media::DecodeAcceleration::Software,
                         output: ferment_engine_media::DecodeOutput::Native,
                     },

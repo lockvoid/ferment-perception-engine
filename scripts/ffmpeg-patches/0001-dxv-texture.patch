@@ -1,0 +1,140 @@
+avcodec/dxv: expose unpacked BC textures before the pixel conversion
+Ferment Perception Engine, 2026-12-26. LGPL-2.1-or-later.
+
+--- a/libavcodec/avcodec.h
++++ b/libavcodec/avcodec.h
+@@ -3001,6 +3001,19 @@
+ int avcodec_is_open(AVCodecContext *s);
+
+ /**
++ * Unpack a single DXV packet without converting its textures to pixels.
++ * The caller owns all buffers. Each output contains tightly packed rows of
++ * 4x4 blocks, including a final partial block for non-multiple dimensions.
++ * DXT1 and DXT5 produce BC1 and BC3 respectively, with plane1 unused.
++ * YCG6 produces BC4 (Y), YG10 BC5 (Y,A). Both require plane1 for BC5
++ * (Co,Cg) at half resolution. Color remains in its encoded association.
++ * @return MKTAG of DXT1, DXT5, YCG6 or YG10, or a negative AVERROR.
++ */
++int av_dxv_texture(const uint8_t *data, size_t size, int width, int height,
++                   uint8_t *plane0, size_t capacity0,
++                   uint8_t *plane1, size_t capacity1);
++
++/**
+  * @}
+  */
+
+--- a/libavcodec/dxv.c
++++ b/libavcodec/dxv.c
+@@ -849,8 +849,8 @@
+     return 0;
+ }
+
+-static int dxv_decode(AVCodecContext *avctx, AVFrame *frame,
+-                      int *got_frame, AVPacket *avpkt)
++static int dxv_decode_packet(AVCodecContext *avctx, AVFrame *frame,
++                             int *got_frame, const uint8_t *data, int data_size)
+ {
+     DXVContext *ctx = avctx->priv_data;
+     GetByteContext *gbc = &ctx->gbc;
+@@ -862,7 +862,7 @@
+     int size = 0, old_type = 0;
+     int ret;
+
+-    bytestream2_init(gbc, avpkt->data, avpkt->size);
++    bytestream2_init(gbc, data, data_size);
+
+     avctx->pix_fmt = AV_PIX_FMT_RGBA;
+     avctx->colorspace = AVCOL_SPC_RGB;
+@@ -1025,6 +1025,9 @@
+     if (ret < 0)
+         return ret;
+
++    if (!frame)
++        return av_bswap32(tag);
++
+     ret = ff_thread_get_buffer(avctx, frame, 0);
+     if (ret < 0)
+         return ret;
+@@ -1075,7 +1078,13 @@
+     /* Frame is ready to be output. */
+     *got_frame = 1;
+
+-    return avpkt->size;
++    return data_size;
++}
++
++static int dxv_decode(AVCodecContext *avctx, AVFrame *frame,
++                      int *got_frame, AVPacket *avpkt)
++{
++    return dxv_decode_packet(avctx, frame, got_frame, avpkt->data, avpkt->size);
+ }
+
+ static av_cold int dxv_init(AVCodecContext *avctx)
+@@ -1115,6 +1124,67 @@
+     memset(ctx->op_data_size, 0, sizeof(ctx->op_data_size));
+
+     return 0;
++}
++
++int av_dxv_texture(const uint8_t *data, size_t size, int width, int height,
++                   uint8_t *plane0, size_t capacity0,
++                   uint8_t *plane1, size_t capacity1)
++{
++    DXVContext ctx = { 0 };
++    AVCodecContext avctx = { .av_class = avcodec_get_class(), .priv_data = &ctx,
++                             .width = width, .height = height };
++    unsigned tag;
++    int ret, bpb, chroma, rows, pitch, stride;
++
++    if (!data || !plane0 || size <= 4 || size > INT_MAX || width <= 0 || height <= 0)
++        return AVERROR(EINVAL);
++    ret = dxv_init(&avctx);
++    if (ret < 0)
++        return ret;
++
++    tag = AV_RL32(data);
++    chroma = tag == DXV_FMT_YCG6 || tag == DXV_FMT_YG10;
++    if (chroma || tag == DXV_FMT_DXT1 || tag == DXV_FMT_DXT5) {
++        bpb = tag == DXV_FMT_DXT1 || tag == DXV_FMT_YCG6 ? 8 : 16;
++        if (size < 12 + bpb)
++            return AVERROR_INVALIDDATA;
++    } else {
++        bpb = tag & 0x40000000 ? 16 : 8;
++    }
++
++    rows = avctx.coded_height / 4;
++    pitch = ((width + 3) / 4) * bpb;
++    stride = (avctx.coded_width / 4) * bpb;
++    if (capacity0 < (size_t)pitch * rows)
++        return AVERROR(EINVAL);
++    if (chroma) {
++        /* The pixel decoder has no raw chroma path or partial BC5 row. */
++        if (data[6] || (rows & 1))
++            return AVERROR_INVALIDDATA;
++        if (!plane1 || capacity1 < (size_t)((width + 7) / 8) * (rows / 2) * 16)
++            return AVERROR(EINVAL);
++    }
++
++    ret = dxv_decode_packet(&avctx, NULL, NULL, data, size);
++    if (ret < 0)
++        goto end;
++    /* LZF reports the actual unpacked size, which may differ from the
++     * requested dimensions. Never copy a partial or oversized texture. */
++    if (ctx.tex_size != (size_t)stride * rows) {
++        ret = AVERROR_INVALIDDATA;
++        goto end;
++    }
++    for (int y = 0; y < rows; y++)
++        memcpy(plane0 + y * pitch, ctx.tex_data + y * stride, pitch);
++    if (chroma) {
++        pitch = ((width + 7) / 8) * 16;
++        stride = (avctx.coded_width / 8) * 16;
++        for (int y = 0; y < rows / 2; y++)
++            memcpy(plane1 + y * pitch, ctx.ctex_data + y * stride, pitch);
++    }
++end:
++    dxv_close(&avctx);
++    return ret;
+ }
+
+ const FFCodec ff_dxv_decoder = {

@@ -130,10 +130,70 @@ impl YcbcrFrame {
         }
     }
 
-    /// RGB on the CPU, for an explicit readback: an HDR picture through the
-    /// engine's SDR chain. Planes are made only for HDR sources.
+    /// Read back as SDR. HDR pictures use the tone mapper; SDR pictures use
+    /// the same matrix/range-aware libav path as proxy thumbnails.
     pub fn to_rgb24(&self, color: ColorInfo) -> Result<CpuFrame> {
-        crate::hdr::to_sdr(&self.picture(), color, CpuPixelFormat::Rgb24)
+        if self.width == 0
+            || self.height == 0
+            || !(8..=16).contains(&self.depth)
+            || self.subsampling.iter().any(|&s| s > 2)
+        {
+            return Err(VideoError::InvalidData("invalid Y'CbCr layout".into()));
+        }
+        let picture = self.picture();
+        if crate::hdr::is_hdr(color.transfer) {
+            return crate::hdr::to_sdr(&picture, color, CpuPixelFormat::Rgb24);
+        }
+
+        let layout = match self.subsampling {
+            [1, 1] => "420",
+            [1, 0] => "422",
+            [0, 0] => "444",
+            [0, 1] => "440",
+            [2, 0] => "411",
+            [2, 2] => "410",
+            _ => {
+                return Err(VideoError::UnsupportedCodec(
+                    "unsupported chroma layout".into(),
+                ));
+            }
+        };
+        let wide = self.depth > 8;
+        let name = if wide {
+            format!("yuv{layout}p{}le", self.depth)
+        } else {
+            format!("yuv{layout}p")
+        };
+        let format = name
+            .parse()
+            .map_err(|_| VideoError::UnsupportedCodec(name))?;
+        let width = self.width as usize;
+        let height = self.height as usize;
+        for plane in picture.planes {
+            plane.check(width, height, wide)?;
+        }
+        let mut frame = ffmpeg_next::frame::Video::new(format, self.width, self.height);
+        if frame.planes() != 3 {
+            return Err(VideoError::BackendUnavailable(
+                "unable to allocate thumbnail planes".into(),
+            ));
+        }
+        for (index, plane) in picture.planes.iter().enumerate() {
+            let stride = frame.stride(index);
+            let (sx, sy) = plane.subsampling;
+            let samples = width.div_ceil(1 << sx);
+            let mask = ((1u32 << self.depth) - 1) as u16;
+            for (y, row) in frame.data_mut(index).chunks_exact_mut(stride).enumerate() {
+                plane.copy_row(
+                    y << sy,
+                    samples,
+                    wide,
+                    mask,
+                    &mut row[..samples * self.bytes_per_code()],
+                );
+            }
+        }
+        crate::platform::libav::thumbnail(&mut None, &frame, (self.width, self.height), color)
     }
 }
 

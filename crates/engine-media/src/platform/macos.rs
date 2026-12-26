@@ -5,7 +5,13 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+mod decompression;
+pub(crate) mod export;
+mod thumbnail;
+pub(crate) use thumbnail::plane_layout;
 
 use async_trait::async_trait;
 use objc2_core_foundation::{
@@ -48,6 +54,7 @@ use objc2_video_toolbox::{
     kVTVideoDecoderReferenceMissingErr,
 };
 
+use crate::mux::{annex_b_nal_units, annex_b_to_length_prefixed};
 use crate::platform::libav::PacketReader;
 use crate::{
     Codec, DecodeOptions, DecodeSession, DecoderConfiguration, EncodeSession, EncodedPacket,
@@ -78,7 +85,9 @@ impl VideoIo for VideoToolboxVideoIo {
         stream_index: u32,
         options: DecodeOptions,
     ) -> Result<Box<dyn DecodeSession>> {
-        if options.acceleration == crate::DecodeAcceleration::Software {
+        if options.acceleration == crate::DecodeAcceleration::Software
+            || !native_output(options.output)
+        {
             return crate::platform::libav::LibavVideoIo
                 .open_decoder_with(source, stream_index, options)
                 .await;
@@ -95,8 +104,13 @@ impl VideoIo for VideoToolboxVideoIo {
     }
 }
 
+fn native_output(output: crate::DecodeOutput) -> bool {
+    use crate::DecodeOutput::*;
+    matches!(output, Native | GpuPlanes | CpuBgra8)
+}
+
 struct DecodedOutput {
-    buffer: CFRetained<CVPixelBuffer>,
+    buffer: MacPixelBuffer,
     pts: MediaTime,
     duration: Option<MediaTime>,
     width: u32,
@@ -105,6 +119,7 @@ struct DecodedOutput {
 
 #[derive(Default)]
 struct DecoderCallbackState {
+    bytes: Arc<AtomicU64>,
     frames: Mutex<VecDeque<DecodedOutput>>,
     error: Mutex<Option<i32>>,
 }
@@ -153,7 +168,7 @@ unsafe extern "C-unwind" fn decompression_callback(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push_back(DecodedOutput {
-                buffer,
+                buffer: MacPixelBuffer::decoded(buffer, &state.bytes),
                 pts,
                 duration,
                 width,
@@ -194,6 +209,9 @@ pub struct VideoToolboxDecoder {
     skip_rasl: bool,
     last_submitted_dts: Option<MediaTime>,
     has_distinct_dts: bool,
+    // VP9, AV1 and ProRes present their output in decode order even when
+    // a packet contains invisible reference pictures or no output at all.
+    in_order: bool,
     reached_eof: bool,
 }
 
@@ -233,6 +251,12 @@ impl VideoToolboxDecoder {
                 "VideoToolbox cannot fulfill a software decode request".into(),
             ));
         }
+        if !native_output(options.output) {
+            return Err(VideoError::UnsupportedCodec(format!(
+                "VideoToolbox cannot supply {:?}",
+                options.output
+            )));
+        }
         let stream = demuxer
             .info()
             .stream(stream_index)
@@ -243,6 +267,20 @@ impl VideoToolboxDecoder {
                 "stream {stream_index} is not video"
             )));
         }
+        // AVI stores only decode times. H.264 and HEVC cannot be presented by
+        // them, and this decoder stamps a picture with its packet's time.
+        if demuxer.info().container == crate::ContainerFormat::Other("avi".into())
+            && matches!(stream.codec, Codec::H264 | Codec::Hevc)
+        {
+            return Err(VideoError::BackendUnavailable(
+                "AVI gives H.264 and HEVC no presentation times".into(),
+            ));
+        }
+        if options.output == crate::DecodeOutput::GpuPlanes && stream.field_order.is_interlaced() {
+            return Err(VideoError::BackendUnavailable(
+                "Interlaced video requires deinterlacing".into(),
+            ));
+        }
         options.validate_color(stream.color, false)?;
         // CPU residency needs a BGRA destination even without a resize. Keep
         // the original coded extent; a consumer never has to fake a resize.
@@ -252,12 +290,22 @@ impl VideoToolboxDecoder {
             })?);
         }
         options.validate()?;
+        if options.output == crate::DecodeOutput::GpuPlanes
+            || matches!(stream.codec, Codec::Av1 | Codec::Vp9)
+        {
+            decompression::check_hardware(&stream.codec)?;
+        }
+        let parameters = demuxer.video_parameters()?;
+        // SAFETY: this packet reader retains the stream's codec parameters.
+        let raw = unsafe { &*parameters.as_ptr() };
         let destination = match (options.output, options.output_size) {
-            (crate::DecodeOutput::GpuPlanes, _) => Destination::Planes(gpu_planes_format(&stream)?),
+            (crate::DecodeOutput::GpuPlanes, _) => {
+                Destination::Planes(decompression::planes_format(&stream, raw)?)
+            }
             (_, Some((width, height))) => Destination::Bgra { width, height },
             (_, None) => Destination::Native,
         };
-        let format_description = make_format_description(&stream)?;
+        let format_description = make_format_description(&stream, raw)?;
         let mut callback_state = Box::<DecoderCallbackState>::default();
         let session =
             make_decompression_session(&format_description, &mut callback_state, destination)?;
@@ -277,6 +325,7 @@ impl VideoToolboxDecoder {
             seek_retry_before: None,
             rewinds: 0,
             hevc: stream.codec == Codec::Hevc,
+            in_order: matches!(stream.codec, Codec::ProRes(_) | Codec::Av1 | Codec::Vp9),
             starting: true,
             skip_rasl: false,
             last_submitted_dts: None,
@@ -342,7 +391,7 @@ impl VideoToolboxDecoder {
                 let presentation_is_decoded = self
                     .last_submitted_dts
                     .is_some_and(|dts| candidate.pts.rescale(dts.time_base).value <= dts.value);
-                (self.reached_eof || presentation_is_decoded || frames.len() > 16)
+                (self.in_order || self.reached_eof || presentation_is_decoded || frames.len() > 16)
                     .then(|| frames.remove(position))
                     .flatten()
             });
@@ -361,7 +410,7 @@ impl VideoToolboxDecoder {
             self.seek_access_start = None;
             self.seek_retry_before = None;
             if let Destination::Planes(format) = self.destination {
-                let written = CVPixelBufferGetPixelFormatType(&output.buffer);
+                let written = CVPixelBufferGetPixelFormatType(output.buffer.as_cv_pixel_buffer());
                 if written != format {
                     return Err(VideoError::InvalidData(format!(
                         "VideoToolbox wrote pixel format {written:#010x}, not the GPU planes \
@@ -369,7 +418,7 @@ impl VideoToolboxDecoder {
                     )));
                 }
             }
-            let buffer = MacPixelBuffer::new(output.buffer);
+            let buffer = output.buffer;
             return Ok(Some(VideoFrame {
                 width: output.width,
                 height: output.height,
@@ -387,7 +436,11 @@ impl VideoToolboxDecoder {
 
     fn submit(&self, packet: &EncodedPacket, discard: bool) -> Result<()> {
         let sample = make_sample_buffer(packet, &self.format_description)?;
-        let mut flags = VTDecodeFrameFlags::Frame_EnableTemporalProcessing;
+        let mut flags = if self.in_order {
+            VTDecodeFrameFlags::empty()
+        } else {
+            VTDecodeFrameFlags::Frame_EnableTemporalProcessing
+        };
         if discard {
             // Decode edit-list dependencies but never surface them to the frame timeline.
             flags |= VTDecodeFrameFlags::Frame_DoNotOutputFrame;
@@ -463,7 +516,7 @@ impl VideoToolboxDecoder {
         self.demuxer.validate()?;
         self.recreate_session()?;
         self.demuxer.seek(target)?;
-        self.seek_target = Some(target.rescale(self.stream_time_base));
+        self.seek_target = Some(target.first_tick_at_or_after(self.stream_time_base));
         self.discard_before_target = discard_before_target;
         self.seek_access_start = None;
         self.seek_retry_before = None;
@@ -474,6 +527,12 @@ impl VideoToolboxDecoder {
 
 #[async_trait(?Send)]
 impl DecodeSession for VideoToolboxDecoder {
+    fn gpu_bytes(&self) -> u64 {
+        // VideoToolbox manages its private reference surfaces. The charge
+        // covers every live output buffer, including the reorder queue.
+        self.callback_state.bytes.load(Ordering::Relaxed)
+    }
+
     async fn seek_sync(&mut self, target: MediaTime) -> Result<()> {
         self.seek_from_sync(target, false)
     }
@@ -851,59 +910,49 @@ impl Drop for VideoToolboxEncoder {
     }
 }
 
-fn make_format_description(stream: &crate::StreamInfo) -> Result<CFRetained<CMFormatDescription>> {
+fn make_format_description(
+    stream: &crate::StreamInfo,
+    parameters: &ffmpeg_next::ffi::AVCodecParameters,
+) -> Result<CFRetained<CMFormatDescription>> {
     let configuration = &stream.decoder_configuration;
+    let extensions = decompression::extensions(stream, parameters)?;
     let mut raw_description: *const CMFormatDescription = ptr::null();
     let output = NonNull::from(&mut raw_description);
     let status = match &configuration.codec {
-        Codec::H264 => {
-            if configuration.parameter_sets.len() < 2 {
-                return Err(VideoError::InvalidData(
-                    "H.264 decode requires SPS and PPS codec-private data".into(),
-                ));
-            }
-            let mut pointers = parameter_set_pointers(configuration)?;
-            let mut sizes: Vec<usize> = configuration
-                .parameter_sets
-                .iter()
-                .map(|set| set.bytes.len())
-                .collect();
+        Codec::H264 | Codec::Hevc => {
+            let sets = parameter_sets(configuration)?;
+            let mut pointers: Vec<_> = sets.iter().map(|set| NonNull::from(&set[0])).collect();
+            let mut sizes: Vec<_> = sets.iter().map(|set| set.len()).collect();
+            let count = sets.len();
+            let pointers = NonNull::from(&mut pointers[0]);
+            let sizes = NonNull::from(&mut sizes[0]);
+            let length_size = nal_length_size(configuration);
+            // SAFETY: all parameter sets are nonempty slices of the retained
+            // stream description. CoreMedia copies them during this call.
             unsafe {
-                CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    None,
-                    pointers.len(),
-                    NonNull::new(pointers.as_mut_ptr()).expect("parameter sets are non-empty"),
-                    NonNull::new(sizes.as_mut_ptr()).expect("parameter sets are non-empty"),
-                    nal_length_size(configuration),
-                    output,
-                )
+                if configuration.codec == Codec::H264 {
+                    CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        None,
+                        count,
+                        pointers,
+                        sizes,
+                        length_size,
+                        output,
+                    )
+                } else {
+                    CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        None,
+                        count,
+                        pointers,
+                        sizes,
+                        length_size,
+                        None,
+                        output,
+                    )
+                }
             }
         }
-        Codec::Hevc => {
-            if configuration.parameter_sets.len() < 3 {
-                return Err(VideoError::InvalidData(
-                    "HEVC decode requires VPS, SPS, and PPS codec-private data".into(),
-                ));
-            }
-            let mut pointers = parameter_set_pointers(configuration)?;
-            let mut sizes: Vec<usize> = configuration
-                .parameter_sets
-                .iter()
-                .map(|set| set.bytes.len())
-                .collect();
-            unsafe {
-                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                    None,
-                    pointers.len(),
-                    NonNull::new(pointers.as_mut_ptr()).expect("parameter sets are non-empty"),
-                    NonNull::new(sizes.as_mut_ptr()).expect("parameter sets are non-empty"),
-                    nal_length_size(configuration),
-                    None,
-                    output,
-                )
-            }
-        }
-        Codec::ProRes(_) => unsafe {
+        Codec::ProRes(_) | Codec::Av1 | Codec::Vp9 => unsafe {
             CMVideoFormatDescriptionCreate(
                 None,
                 video_toolbox_codec(&configuration.codec)?,
@@ -911,7 +960,7 @@ fn make_format_description(stream: &crate::StreamInfo) -> Result<CFRetained<CMFo
                     .map_err(|_| VideoError::InvalidData("video width exceeds i32".into()))?,
                 i32::try_from(stream.height.unwrap_or(0))
                     .map_err(|_| VideoError::InvalidData("video height exceeds i32".into()))?,
-                None,
+                extensions.as_deref().map(CFDictionary::as_opaque),
                 output,
             )
         },
@@ -956,16 +1005,20 @@ fn decoder_color_description(
         unsafe { kCMFormatDescriptionExtension_FullRangeVideo },
         CFBoolean::new(stream.color.range == crate::ColorRange::Full),
     );
-    if stream.color.primaries != crate::ColorPrimaries::Unspecified {
+    // These two only label the decoded buffers: the planes do not depend on
+    // them, and the stream's own colour travels with every frame. A tag that
+    // CoreVideo has no name for is left out. It must not refuse a stream the
+    // hardware can decode.
+    if let Ok(primaries) = color_primaries_value(stream.color.primaries) {
         typed.set(
             unsafe { kCMFormatDescriptionExtension_ColorPrimaries },
-            color_primaries_value(stream.color.primaries)?,
+            primaries,
         );
     }
-    if stream.color.transfer != crate::TransferCharacteristic::Unspecified {
+    if let Some(transfer) = decode_transfer_value(stream.color.transfer) {
         typed.set(
             unsafe { kCMFormatDescriptionExtension_TransferFunction },
-            transfer_function_value(stream.color.transfer)?,
+            transfer,
         );
     }
     let dimensions = unsafe { CMVideoFormatDescriptionGetDimensions(&description) };
@@ -1006,6 +1059,16 @@ fn make_decompression_session(
         Destination::Planes(format) => Some(gpu_planes_attributes(format)?),
     };
     let mut raw_session = ptr::null_mut();
+    let required = matches!(destination, Destination::Planes(_));
+    // SAFETY: the VideoToolbox specification keys are immortal CFStrings.
+    let policy = unsafe {
+        if required {
+            objc2_video_toolbox::kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+        } else {
+            objc2_video_toolbox::kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder
+        }
+    };
+    let specification = CFDictionary::from_slices(&[policy], &[CFBoolean::new(true)]);
     // SAFETY: Callback record, attributes and out-pointer are valid for the
     // call; the pointed-to state remains stable for the entire returned
     // session.
@@ -1013,7 +1076,7 @@ fn make_decompression_session(
         VTDecompressionSession::create(
             None,
             format_description,
-            None,
+            Some(specification.as_opaque()),
             destination_attributes
                 .as_deref()
                 .map(CFDictionary::as_opaque),
@@ -1021,12 +1084,33 @@ fn make_decompression_session(
             NonNull::from(&mut raw_session),
         )
     };
+    if required && status != 0 {
+        // SAFETY: the video format description lives for this call.
+        let (codec, size) = unsafe {
+            (
+                format_description.media_sub_type().to_be_bytes(),
+                objc2_core_media::CMVideoFormatDescriptionGetDimensions(format_description),
+            )
+        };
+        return Err(VideoError::BackendUnavailable(format!(
+            "hardware VTDecompressionSessionCreate for {} {}×{} returned status {status}",
+            String::from_utf8_lossy(&codec),
+            size.width,
+            size.height
+        )));
+    }
     check_status("VTDecompressionSessionCreate", status)?;
     let pointer = NonNull::new(raw_session).ok_or_else(|| {
         VideoError::InvalidData("VideoToolbox returned a null decoder session".into())
     })?;
     // SAFETY: VideoToolbox Create returned a +1 retained object.
-    Ok(unsafe { CFRetained::from_raw(pointer) })
+    let session = unsafe { CFRetained::from_raw(pointer) };
+    if required && let Err(error) = decompression::verify_hardware(&session) {
+        // SAFETY: no frames have been sent, so there are no callbacks to drain.
+        unsafe { session.invalidate() };
+        return Err(error);
+    }
+    Ok(session)
 }
 
 /// What a decompression session asks VideoToolbox to write.
@@ -1039,38 +1123,6 @@ enum Destination {
     /// Metal-compatible bi-planar Y'CbCr of this pixel format at the source
     /// size, for a GPU that reads the planes in place.
     Planes(u32),
-}
-
-/// The uncompressed bi-planar layout a GPU reads a stream's pictures from:
-/// its own depth and range; 4:2:0 for H.264 and HEVC, 4:2:2 for ProRes 422.
-/// ProRes 4444 may carry alpha, which bi-planar Y'CbCr has no room for.
-fn gpu_planes_format(stream: &crate::StreamInfo) -> Result<u32> {
-    use crate::{Codec, ColorRange, ProResProfile};
-    use objc2_core_video::{
-        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
-        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-        kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
-        kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
-    };
-    let full = stream.color.range == ColorRange::Full;
-    let deep = stream.color.bits_per_channel.is_some_and(|bits| bits > 8);
-    Ok(match &stream.codec {
-        Codec::ProRes(ProResProfile::P4444 | ProResProfile::P4444Xq) => {
-            return Err(VideoError::BackendUnavailable(
-                "ProRes 4444 keeps its alpha on the CPU path".into(),
-            ));
-        }
-        Codec::ProRes(_) if full => kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
-        Codec::ProRes(_) => kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
-        _ => match (deep, full) {
-            (false, false) => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-            (false, true) => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            (true, false) => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-            (true, true) => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
-        },
-    })
 }
 
 /// Destination attributes for GPU planes: `format`, IOSurface-backed and
@@ -1292,18 +1344,44 @@ fn make_sample_buffer(
     Ok(unsafe { CFRetained::from_raw(pointer) })
 }
 
-fn parameter_set_pointers(configuration: &DecoderConfiguration) -> Result<Vec<NonNull<u8>>> {
-    configuration
-        .parameter_sets
-        .iter()
-        .map(|set| {
-            NonNull::new(set.bytes.as_ptr().cast_mut()).ok_or_else(|| {
-                VideoError::InvalidData(
-                    "codec configuration contains an empty parameter set".into(),
-                )
-            })
-        })
-        .collect()
+fn parameter_sets(config: &DecoderConfiguration) -> Result<Vec<&[u8]>> {
+    let avc = config.codec == Codec::H264;
+    let types: &[u8] = if avc { &[7, 8] } else { &[32, 33, 34] };
+    let kind = |unit: &[u8]| {
+        if avc {
+            unit[0] & 31
+        } else {
+            (unit[0] >> 1) & 63
+        }
+    };
+    // MPEG-TS carries start-code-delimited SPS/PPS (and HEVC VPS).
+    // Skip access unit delimiters and SEI. Preserve every set of each type.
+    let units = if config.packetization == Packetization::AnnexB {
+        annex_b_nal_units(&config.description)
+    } else {
+        config
+            .parameter_sets
+            .iter()
+            .map(|set| set.bytes.as_slice())
+            .collect()
+    };
+    let mut sets = Vec::new();
+    for &ty in types {
+        let before = sets.len();
+        sets.extend(
+            units
+                .iter()
+                .copied()
+                .filter(|unit| !unit.is_empty() && kind(unit) == ty),
+        );
+        if sets.len() == before {
+            return Err(VideoError::InvalidData(format!(
+                "{:?} requires parameter set {ty}",
+                config.codec
+            )));
+        }
+    }
+    Ok(sets)
 }
 
 fn nal_length_size(configuration: &DecoderConfiguration) -> i32 {
@@ -1317,6 +1395,8 @@ fn video_toolbox_codec(codec: &Codec) -> Result<u32> {
     match codec {
         Codec::H264 => Ok(kCMVideoCodecType_H264),
         Codec::Hevc => Ok(kCMVideoCodecType_HEVC),
+        Codec::Vp9 => Ok(objc2_core_media::kCMVideoCodecType_VP9),
+        Codec::Av1 => Ok(objc2_core_media::kCMVideoCodecType_AV1),
         Codec::ProRes(ProResProfile::Proxy) => Ok(kCMVideoCodecType_AppleProRes422Proxy),
         Codec::ProRes(ProResProfile::Lt) => Ok(kCMVideoCodecType_AppleProRes422LT),
         Codec::ProRes(ProResProfile::Standard | ProResProfile::Unknown) => {
@@ -1449,6 +1529,18 @@ fn color_primaries_value(primaries: crate::ColorPrimaries) -> Result<&'static CF
     }
 }
 
+/// The label of a decode session's buffers. BT.2020's ten- and twelve-bit
+/// curves are the BT.709 curve.
+fn decode_transfer_value(transfer: crate::TransferCharacteristic) -> Option<&'static CFString> {
+    match transfer {
+        crate::TransferCharacteristic::Bt2020TenBit
+        | crate::TransferCharacteristic::Bt2020TwelveBit => {
+            Some(unsafe { kCVImageBufferTransferFunction_ITU_R_709_2 })
+        }
+        other => transfer_function_value(other).ok(),
+    }
+}
+
 fn transfer_function_value(transfer: crate::TransferCharacteristic) -> Result<&'static CFString> {
     match transfer {
         crate::TransferCharacteristic::Bt709 | crate::TransferCharacteristic::Smpte170M => {
@@ -1533,33 +1625,6 @@ fn check_status(operation: &'static str, status: i32) -> Result<()> {
     }
 }
 
-fn annex_b_to_length_prefixed(data: &[u8]) -> Result<Vec<u8>> {
-    let mut units = Vec::new();
-    let mut cursor = find_start_code(data, 0);
-    while let Some((start, width)) = cursor {
-        let payload_start = start + width;
-        let next = find_start_code(data, payload_start);
-        let payload_end = next.map_or(data.len(), |(position, _)| position);
-        if payload_end > payload_start {
-            units.push(&data[payload_start..payload_end]);
-        }
-        cursor = next;
-    }
-    if units.is_empty() {
-        return Err(VideoError::InvalidData(
-            "Annex-B packet contains no start code".into(),
-        ));
-    }
-    let mut output = Vec::with_capacity(data.len());
-    for unit in units {
-        let length = u32::try_from(unit.len())
-            .map_err(|_| VideoError::InvalidData("NAL unit exceeds u32".into()))?;
-        output.extend_from_slice(&length.to_be_bytes());
-        output.extend_from_slice(unit);
-    }
-    Ok(output)
-}
-
 fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut index = from;
     while index + 3 <= data.len() {
@@ -1641,6 +1706,53 @@ mod tests {
     fn fixture() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/generated/h264-gop4.mp4")
+    }
+
+    #[test]
+    fn one_packet_reaches_the_display_after_an_in_order_seek() {
+        use crate::DecodeOutput;
+        use futures_executor::block_on;
+        let root = std::env::var_os("FERMENT_GATE_CLIPS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gpu")
+            });
+        for (name, codec) in [
+            ("av1-8.mp4", Codec::Av1),
+            ("av1-10.mp4", Codec::Av1),
+            ("vp9-8.mp4", Codec::Vp9),
+            ("vp9-10.mp4", Codec::Vp9),
+            ("proxy.mov", Codec::ProRes(ProResProfile::Proxy)),
+        ] {
+            let options = DecodeOptions {
+                output: DecodeOutput::GpuPlanes,
+                ..Default::default()
+            };
+            let result = VideoToolboxDecoder::open_with(&root.join(name), 0, options);
+            if decompression::check_hardware(&codec).is_err() {
+                assert!(matches!(result, Err(VideoError::BackendUnavailable(_))));
+                continue;
+            }
+            let mut session = result.unwrap();
+            let time_base = TimeBase::new(1, 12).unwrap();
+            block_on(session.seek(MediaTime::new(8, time_base))).unwrap();
+            let frame = block_on(session.decode_next()).unwrap().unwrap();
+            assert_eq!(frame.pts.rescale(time_base).value, 8, "{name}");
+            let next = session
+                .demuxer
+                .next_packet()
+                .unwrap()
+                .expect("decoder read ahead");
+            assert_eq!(next.pts.unwrap().rescale(time_base).value, 9, "{name}");
+            let bytes = session.gpu_bytes();
+            assert!(bytes >= 256 * 256 * 3 / 2);
+            let held = frame.clone();
+            drop(frame);
+            block_on(session.seek(MediaTime::ZERO)).unwrap();
+            assert_eq!(session.gpu_bytes(), bytes);
+            drop(held);
+            assert_eq!(session.gpu_bytes(), 0);
+        }
     }
 
     #[test]
@@ -1920,5 +2032,31 @@ mod tests {
             &[0, 0, 0, 1, 19 << 1, 1],
             Packetization::AnnexB,
         ));
+    }
+}
+
+#[cfg(test)]
+mod decode_label_tests {
+    use super::decode_transfer_value;
+    use crate::TransferCharacteristic;
+
+    #[test]
+    fn a_transfer_tag_without_a_name_never_refuses_a_decode_session() {
+        for named in [
+            TransferCharacteristic::Bt709,
+            TransferCharacteristic::Bt2020TenBit,
+            TransferCharacteristic::Bt2020TwelveBit,
+            TransferCharacteristic::Hlg,
+            TransferCharacteristic::Pq,
+        ] {
+            assert!(decode_transfer_value(named).is_some(), "{named:?}");
+        }
+        // Gamma 2.8 of old PAL files, and a tag nobody set.
+        for unnamed in [
+            TransferCharacteristic::Other(5),
+            TransferCharacteristic::Unspecified,
+        ] {
+            assert!(decode_transfer_value(unnamed).is_none(), "{unnamed:?}");
+        }
     }
 }

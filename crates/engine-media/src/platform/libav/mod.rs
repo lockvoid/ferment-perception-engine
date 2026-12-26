@@ -12,7 +12,12 @@
 //! nothing shells out to an `ffmpeg` executable.
 
 mod audio;
+mod blocks;
+#[cfg(windows)]
+mod d3d11;
 mod decode;
+mod deinterlace;
+mod dxv_rgb;
 mod float;
 // Dead on macOS, which encodes through its own VideoToolbox session
 // (amendment A1) — but compiled and TESTED there against
@@ -21,11 +26,12 @@ mod float;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod encode;
 mod error;
-mod hw;
-mod input;
+pub mod export;
+pub(super) mod input;
 mod log;
 mod mux;
 mod packets;
+mod policy;
 mod probe;
 mod proxy;
 mod remux_audio;
@@ -36,9 +42,14 @@ pub use error::check_av;
 pub use mux::LibavMuxer;
 pub use packets::PacketReader;
 pub use probe::{probe, probe_stream};
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use proxy::reduced_thumb_extent;
+pub(crate) use proxy::thumbnail;
+#[cfg(windows)]
+pub use proxy::write_proxy_on_adapter;
 pub use proxy::{
-    ProxyReport, ProxyThumb, ProxyThumbs, proxy_extent, thumb_extent, write_proxy,
-    write_proxy_with_thumbs,
+    ProxyCodec, ProxyPlan, ProxyReport, ProxyThumb, ProxyThumbs, proxy_extent, thumb_extent,
+    write_proxy, write_proxy_with_thumbs,
 };
 pub use remux_audio::{AudioPassthroughPacket, AudioPassthroughReader, AudioPassthroughTrack};
 
@@ -70,7 +81,7 @@ mod tests {
     use super::*;
 
     /// The pin, asserted rather than assumed. `scripts/provision-ffmpeg`
-    /// vendors FFmpeg 8.1.x, whose libavformat is major 62 — and the whole
+    /// vendors FFmpeg 9.1, whose libavformat is major 63 — and the whole
     /// backend is written against that ABI. A box that provisioned something
     /// else fails here, in one line, instead of somewhere inside a decode.
     #[test]
@@ -80,6 +91,15 @@ mod tests {
         let packed = unsafe { ffmpeg_next::ffi::avformat_version() };
         let (major, minor, micro) = (packed >> 16, (packed >> 8) & 0xff, packed & 0xff);
         println!("libavformat {major}.{minor}.{micro}");
-        assert_eq!(major, 62, "expected the FFmpeg 8.1 ABI (libavformat 62)");
+        assert_eq!((major, minor), (63, 16), "expected FFmpeg 9.1 libavformat");
+        // SAFETY: all version accessors are side-effect free.
+        unsafe {
+            use ffmpeg_next::ffi::*;
+            assert_eq!(avcodec_version() >> 16, 63);
+            assert_eq!(avutil_version() >> 16, 61);
+            assert_eq!(avfilter_version() >> 16, 12);
+            assert_eq!(swresample_version() >> 16, 7);
+            assert_eq!(swscale_version() >> 16, 10);
+        }
     }
 }

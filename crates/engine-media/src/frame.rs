@@ -358,6 +358,23 @@ impl CpuFrame {
 #[derive(Debug, Clone)]
 pub struct MacPixelBuffer {
     inner: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    // A cloned frame retains the same charge through its last GPU use.
+    _charge: Option<Arc<DecodedBytes>>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct DecodedBytes {
+    bytes: u64,
+    total: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for DecodedBytes {
+    fn drop(&mut self) {
+        self.total
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 // SAFETY: a CVPixelBuffer is a CoreFoundation object whose retain and release
@@ -448,7 +465,34 @@ impl MacPixelBuffer {
     pub(crate) fn new(
         inner: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
     ) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            _charge: None,
+        }
+    }
+
+    pub(crate) fn decoded(
+        inner: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+        total: &Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        let bytes = objc2_core_video::CVPixelBufferGetDataSize(&inner) as u64;
+        total.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            inner,
+            _charge: Some(Arc::new(DecodedBytes {
+                bytes,
+                total: total.clone(),
+            })),
+        }
+    }
+
+    /// Whether a thumbnail can read this buffer's planes. A plane count of two
+    /// does not say so: compressed and 4:4:4 layouts have two planes too.
+    fn has_thumbnail_planes(&self) -> bool {
+        crate::platform::macos::plane_layout(objc2_core_video::CVPixelBufferGetPixelFormatType(
+            &self.inner,
+        ))
+        .is_some()
     }
 
     /// Borrow the retained native buffer for IOSurface/Metal interop.
@@ -521,7 +565,7 @@ impl MacPixelBuffer {
         }
 
         drop(_unlock);
-        Ok(Self { inner })
+        Ok(Self::new(inner))
     }
 
     /// Explicit readback boundary. The native retained pixel buffer stays
@@ -897,8 +941,50 @@ pub(crate) fn ycbcr_to_rgb(
     ]
 }
 
+/// Two shared NT handles, valid for as long as this picture is held.
+/// A renderer retains a clone until all reads on its queue have finished.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct D3d11Picture(pub(crate) std::sync::Arc<crate::platform::windows::gpu::Picture>);
+
+#[cfg(windows)]
+impl D3d11Picture {
+    /// Luma first, then interleaved chroma at half resolution rounded up.
+    pub fn handles(&self) -> [std::os::windows::io::BorrowedHandle<'_>; 2] {
+        self.0.pair().planes.each_ref().map(|plane| plane.handle())
+    }
+
+    pub fn width(&self) -> u32 {
+        self.0.pair().key.0
+    }
+    pub fn height(&self) -> u32 {
+        self.0.pair().key.1
+    }
+    pub fn bit_depth(&self) -> u8 {
+        if self.0.pair().key.2 { 10 } else { 8 }
+    }
+    /// Number of low zero bits in each channel of the shared texture.
+    pub fn shift(&self) -> u8 {
+        if self.0.pair().key.2 { 6 } else { 0 }
+    }
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for D3d11Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("D3d11Picture")
+            .field("width", &self.width())
+            .field("height", &self.height())
+            .field("bit_depth", &self.bit_depth())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum FrameBuffer {
+    #[cfg(windows)]
+    D3d11(D3d11Picture),
+    Blocks(crate::BlockFrame),
     Cpu(CpuFrame),
     Yuv420(Yuv420Frame),
     /// A software decoder's own Y'CbCr codes, for a GPU to convert
@@ -929,7 +1015,12 @@ impl VideoFrame {
     /// method in the hot path.
     pub fn to_cpu_rgb(&self) -> Result<CpuFrame> {
         match &self.buffer {
+            #[cfg(windows)]
+            FrameBuffer::D3d11(_) => Err(crate::VideoError::UnsupportedCodec(
+                "D3D11 planes stay on the GPU. Request CPU output for RGB pixels".into(),
+            )),
             FrameBuffer::Cpu(frame) => Ok(frame.to_rgb24()),
+            FrameBuffer::Blocks(blocks) => Ok(blocks.to_bgra8(self.width, self.height)?.to_rgb24()),
             FrameBuffer::Yuv420(frame) => frame.to_rgb24(self.color),
             FrameBuffer::Ycbcr(frame) => frame.to_rgb24(self.color),
             #[cfg(target_os = "macos")]
@@ -1029,15 +1120,55 @@ impl VideoFrame {
         Self::encodable_from_cpu(&cpu, width, height, self.pts, self.duration, color)
     }
 
-    /// A small RGB copy of this frame at `width`×`height` — thumbnails,
-    /// analysis inputs. On macOS the scale happens in the pixel-transfer
-    /// session and only the small picture is read back; elsewhere the full
-    /// frame is downloaded and resampled on the CPU.
-    pub fn scaled_cpu_rgb(&self, width: u32, height: u32) -> Result<CpuFrame> {
-        #[cfg(target_os = "macos")]
-        if let FrameBuffer::MacOS(buffer) = &self.buffer
-            && (self.width != width || self.height != height)
+    /// Fit an RGB strip cell even when the source is smaller than the cell.
+    /// A GPU readback must still be smaller than its source. Only the reduced
+    /// thumbnail is resized to the strip's requested display dimensions.
+    pub fn thumbnail_rgb(&self, width: u32, height: u32) -> Result<CpuFrame> {
+        if width == 0 || height == 0 {
+            return Err(VideoError::InvalidData("empty thumbnail cell".into()));
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if width > self.width
+            || height > self.height
+            || (width, height) == (self.width, self.height)
         {
+            #[cfg(windows)]
+            let gpu = matches!(self.buffer, FrameBuffer::D3d11(_));
+            #[cfg(target_os = "macos")]
+            let gpu =
+                matches!(&self.buffer, FrameBuffer::MacOS(buffer) if buffer.has_thumbnail_planes());
+            if gpu {
+                let (w, h) = crate::platform::libav::reduced_thumb_extent(
+                    (self.width, self.height),
+                    (width, height),
+                );
+                return self.scaled_cpu_rgb(w, h)?.scaled_to(width, height);
+            }
+        }
+        self.scaled_cpu_rgb(width, height)
+    }
+
+    /// A small RGB copy of this frame at `width`×`height` — thumbnails,
+    /// analysis inputs. VideoToolbox and D3D11 scale before readback.
+    /// GPU planes require a smaller output to prevent full-frame downloads.
+    pub fn scaled_cpu_rgb(&self, width: u32, height: u32) -> Result<CpuFrame> {
+        #[cfg(windows)]
+        if let FrameBuffer::D3d11(buffer) = &self.buffer {
+            if width >= self.width && height >= self.height {
+                return Err(VideoError::UnsupportedCodec(
+                    "D3D11 thumbnails require a reduced extent".into(),
+                ));
+            }
+            return crate::platform::windows::mf::thumbnail(buffer, (width, height), self.color);
+        }
+        #[cfg(target_os = "macos")]
+        if let FrameBuffer::MacOS(buffer) = &self.buffer {
+            if buffer.has_thumbnail_planes() {
+                return buffer.thumbnail_planes(width, height)?.to_rgb24(self.color);
+            }
+            if (width, height) == (self.width, self.height) {
+                return self.to_cpu_rgb();
+            }
             let small = MacPixelBuffer::new(crate::platform::macos::transfer_scaled(
                 buffer.as_cv_pixel_buffer(),
                 width,

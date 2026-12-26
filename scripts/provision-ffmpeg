@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Provision the FFmpeg libav* shared libraries `ferment-engine-media` links
-# against, into the Tauri vendor path — the ONNX Runtime pattern, one script
-# for three targets.
+# Provision the FFmpeg shared libraries, desktop programs and notices.
+# Native macOS builds need Meson, Ninja, CMake, autotools, pkg-config and
+# Python 3.9+. Windows and Linux builds use Docker with the same recipes.
 #
 #   scripts/provision-ffmpeg                      host target, from the CDN
 #   scripts/provision-ffmpeg x86_64-pc-windows-msvc
@@ -20,7 +20,9 @@
 #
 # Layout after a run (gitignored, exactly like vendor/onnxruntime):
 #
-#   vendor/ffmpeg/<target>/lib/libav*.dylib|.so|.dll
+#   vendor/ffmpeg/<target>/lib/     link libraries
+#   vendor/ffmpeg/<target>/bin/     desktop tools and Windows DLLs
+#   vendor/ffmpeg/<target>/licenses/ desktop dependency notices
 #   vendor/ffmpeg/<target>/include/libavcodec/...
 #   vendor/ffmpeg/host -> <host target>
 #
@@ -36,25 +38,20 @@
 #                            `file:///abs/path` works — that is how the
 #                            download path is exercised before an artifact is
 #                            published.
-#   FFMPEG_SOURCE_DIR        --build: reuse an already-extracted source tree
+#   FFMPEG_SOURCE_DIR        --build: pristine source tree for out-of-tree builds.
+#                            Its digest is not checked, so --package refuses it
+#   FFMPEG_JOBS              --build: parallel jobs for make, Ninja and CMake
 #   FERMENT_FFMPEG_VENDOR    provision into this directory instead of
 #                            vendor/ffmpeg
 #   ANDROID_NDK_HOME         the NDK the Android cross-build uses (required
-#                            for aarch64-linux-android; `source
-#                            ../ferment-cuts-android/scripts/env` sets it)
+#                            for aarch64-linux-android)
 #   ANDROID_API              NDK platform level for the Android build
 #                            (default below; must be <= the app's minSdk)
 
 set -euo pipefail
 
-# FFmpeg 8.1.2. The pin is set by two constraints, both checked rather than
-# assumed (see docs/fleet/2026-09-02_02_libav-media-backend_report.md):
-#   • `ffmpeg-sys-next` 9.0.0's build.rs emits the `ffmpeg_8_0`/`ffmpeg_8_1`
-#     cfgs at libavcodec 62.8/62.28, so an 8.x pin is what the bindings speak.
-#   • Ruling 3 asks for 8.0.x. 8.1.2 is the newest 8.x and the oldest one
-#     still carrying upstream security fixes; 8.0 is closed. Both satisfy the
-#     cfg test above, so the newer is pinned.
-VERSION="${FFMPEG_VERSION:-8.1.2}"
+# FFmpeg 9.1 uses libavcodec and libavformat ABI 63.
+VERSION="${FFMPEG_VERSION:-9.1}"
 
 # Which compile of that release. The CDN's objects are immutable — a year of
 # `max-age`, never rewritten — so a rebuild with a changed `configure_flags`
@@ -66,8 +63,9 @@ VERSION="${FFMPEG_VERSION:-8.1.2}"
 # Build 3 adds FFV1, so a lossless live recording can be imported and replayed
 # through the same media decoder as every other saved video resource.
 # Build 4 adds AVI for exact CFR recording timestamps, including 60 and
-# 30000/1001 FPS; Matroska's millisecond clock cannot represent that grid.
-BUILD="${FFMPEG_BUILD:-5}"
+# 30000/1001 FPS. Build 5 adds NUT and rawvideo. Build 6 ships the full
+# desktop LGPL component set, with each target checked against its manifest.
+BUILD="${FFMPEG_BUILD:-6}"
 ARTIFACT="$VERSION-$BUILD"
 
 CDN_BASE="https://public.lockvoid.com/ferment/studio/vendor/ffmpeg"
@@ -84,41 +82,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # directory instead of the tree the running binary's rpath points at.
 VENDOR="${FERMENT_FFMPEG_VENDOR:-$ROOT/vendor/ffmpeg}"
 
-# The six libraries `ffmpeg-next`'s enabled features link, in dependency order.
+# Android uses the original six. Desktop targets also ship libavdevice.
 LIBS=(avutil swresample swscale avcodec avformat avfilter)
 
-# --------------------------------------------------------------------------
-# Provenance: every target is BUILT here, from the same pinned source tarball
-# and the same component whitelist.
-#
-# Ruling 4 named BtbN/FFmpeg-Builds as the source of the Windows and Linux
-# artifacts. Measured on 2026-09-02, their `*-lgpl-shared` build cannot carry
-# this track's licensing posture and is not used:
-#
-#   • It configures --enable-version3, so it is LGPL *3*, not the
-#     LGPL-2.1-or-later that ruling 6 puts in THIRD_PARTY_NOTICES.md.
-#   • It links ~40 further third-party libraries (libaom, dav1d, SVT-AV1,
-#     openh264, libass, libbluray, libjxl, librav1e, openal, SDL2, AMF,
-#     ffnvcodec …), each with its own notice and source-offer obligation.
-#   • It enables libssh/librist/libsrt — network protocol stacks ruling 16
-#     puts out of scope ("files only; no interrupt_callback").
-#   • 137 MB of DLLs against roughly 12 MB for the whitelist below.
-#
-# Ruling 3 already states a Windows configure line, which only has a use if we
-# build Windows ourselves — so that is what happens here. macOS builds
-# natively; Windows and Linux cross-build in a pinned container, because the
-# artifact must not depend on whose laptop made it.
-
 FFMPEG_SOURCE_URL="https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
-FFMPEG_SOURCE_SHA256="464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c"
+FFMPEG_SOURCE_SHA256="1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
 
-# nv-codec-headers, for the Windows NVDEC/NVENC build. MIT licensed, and
-# FFmpeg 8.1's configure wants >= 12.1.14.0.
-NV_HEADERS_VERSION="n12.2.72.0"
-NV_HEADERS_URL="https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/$NV_HEADERS_VERSION.tar.gz"
-NV_HEADERS_SHA256="dbeaec433d93b850714760282f1d0992b1254fc3b5a6cb7d76fc1340a1e47563"
-
-CROSS_IMAGE="ferment-ffmpeg-cross:$VERSION"
+# Includes the NVENC and AMF header archives. No driver binaries ship.
+SOURCE_MANIFEST="$ROOT/scripts/ffmpeg-sources.txt"
+CROSS_IMAGE="ferment-ffmpeg-cross:$ARTIFACT"
 
 # --------------------------------------------------------------------------
 # Helpers
@@ -137,6 +109,24 @@ host_target() {
     esac
 }
 
+# The only names a target may have. Each becomes a directory under $VENDOR that
+# is removed and rebuilt, so nothing else gets that far.
+check_target() {
+    case "$1" in
+    aarch64-apple-darwin | x86_64-pc-windows-msvc | x86_64-unknown-linux-gnu) ;;
+    # The narrow Android build has no component list by design.
+    aarch64-linux-android) ;;
+    x86_64-apple-darwin | aarch64-unknown-linux-gnu)
+        echo "provision-ffmpeg: no verified component list for $1: build $BUILD is produced for aarch64-apple-darwin, x86_64-pc-windows-msvc and x86_64-unknown-linux-gnu" >&2
+        exit 1
+        ;;
+    *)
+        echo "provision-ffmpeg: unknown target $1 (expected aarch64-apple-darwin, x86_64-pc-windows-msvc, x86_64-unknown-linux-gnu or aarch64-linux-android)" >&2
+        exit 1
+        ;;
+    esac
+}
+
 # The NDK platform level the Android libraries are linked against. 33, not
 # cargo-ndk's default of 21: it is this project's minSdk, and the engine's
 # cdylib is linked at the same level.
@@ -150,7 +140,7 @@ ndk_bin() {
     # the EXIT trap on bash 3.2 (macOS), and the script exits 0 having built
     # nothing. An explicit exit survives.
     [[ -n "${ANDROID_NDK_HOME:-}" ]] || {
-        echo "provision-ffmpeg: ANDROID_NDK_HOME is required for an Android target (source ../ferment-cuts-android/scripts/env)" >&2
+        echo "provision-ffmpeg: ANDROID_NDK_HOME is required for an Android target; set it to the NDK directory" >&2
         exit 1
     }
     local prebuilt
@@ -208,11 +198,36 @@ verify_tree() {
     local missing=()
     [[ -f "$dir/include/libavcodec/avcodec.h" ]] || missing+=("include/libavcodec/avcodec.h")
     for lib in "${LIBS[@]}"; do
-        # macOS .dylib, Linux .so, Windows import .lib + runtime .dll in bin/.
-        compgen -G "$dir/lib/lib$lib.*" >/dev/null ||
-            compgen -G "$dir/lib/$lib.lib" >/dev/null ||
-            missing+=("lib/$lib")
+        case "$target" in
+        *-windows-*)
+            [[ -f "$dir/lib/$lib.lib" ]] || missing+=("lib/$lib.lib")
+            compgen -G "$dir/bin/$lib-*.dll" >/dev/null || missing+=("bin/$lib-*.dll")
+            ;;
+        *-apple-darwin) [[ -f "$dir/lib/lib$lib.dylib" ]] || missing+=("lib/lib$lib.dylib") ;;
+        *) [[ -f "$dir/lib/lib$lib.so" ]] || missing+=("lib/lib$lib.so") ;;
+        esac
     done
+    if [[ "$target" != *-linux-android ]]; then
+        local tool notice ext=""
+        if [[ "$target" == *-windows-* ]]; then ext=.exe; fi
+        for tool in ffmpeg ffprobe; do
+            [[ -f "$dir/bin/$tool$ext" ]] || missing+=("bin/$tool$ext")
+        done
+        for notice in FFmpeg-LGPL-2.1 dav1d-COPYING lame-COPYING libvpx-LICENSE opus-COPYING \
+            webp-COPYING snappy-COPYING zimg-COPYING freetype-FTL.TXT harfbuzz-COPYING \
+            fribidi-COPYING libass-COPYING srt-LICENSE; do
+            [[ -s "$dir/licenses/$notice" ]] || missing+=("licenses/$notice")
+        done
+        if [[ "$target" == *-windows-* ]]; then
+            for notice in amf-MIT nv-MIT mingw-w64-COPYRIGHT gcc-runtime-COPYRIGHT \
+                zlib-COPYRIGHT toolchain-packages.txt; do
+                [[ -s "$dir/licenses/$notice" ]] || missing+=("licenses/$notice")
+            done
+        fi
+        grep -q '^int av_dxv_texture(' "$dir/include/libavcodec/avcodec.h" ||
+            missing+=("av_dxv_texture declaration")
+        cmp "$dir/components.txt" "$ROOT/scripts/ffmpeg-components/$target.txt"
+    fi
     if ((${#missing[@]})); then
         echo "provision-ffmpeg: $target is incomplete — missing ${missing[*]}" >&2
         exit 1
@@ -258,24 +273,27 @@ assert_dependencies() {
 # every macOS binary is allowed to assume exists. A Homebrew, MacPorts or
 # /usr/local path is the failure this exists to catch.
 assert_macos_dependencies() {
-    local dir="$1" library offender
+    local dir="$1" library imports offender
     command -v otool >/dev/null 2>&1 || {
         echo "provision-ffmpeg: otool is required to verify the artifact" >&2
         exit 1
     }
-    for library in "$dir"/lib/lib*.dylib; do
+    for library in "$dir"/lib/lib*.dylib "$dir/bin/ffmpeg" "$dir/bin/ffprobe"; do
         [[ -L "$library" ]] && continue
-        offender="$(
-            otool -L "$library" | tail -n +2 | awk '{print $1}' |
-                grep -v -e '^@rpath/' -e '^/System/Library/' -e '^/usr/lib/' || true
-        )"
+        imports="$(otool -L "$library" | tail -n +2 | awk '{print $1}')"
+        [[ -n "$imports" ]] || { echo "No imports in $library" >&2; exit 1; }
+        offender="$(grep -v -e '^@rpath/' -e '^/System/Library/' -e '^/usr/lib/' <<<"$imports" || true)"
         if [[ -n "$offender" ]]; then
             echo "provision-ffmpeg: $(basename "$library") links outside the system:" >&2
-            printf '  %s\n' $offender >&2
+            printf '  %s\n' "$offender" >&2
             echo "  (configure auto-detected a library on the build box — see --disable-autodetect)" >&2
             exit 1
         fi
     done
+    nm -gU "$dir/lib/libavcodec.dylib" | grep -E ' T _av_dxv_texture$' || {
+        echo "provision-ffmpeg: missing av_dxv_texture export" >&2
+        exit 1
+    }
     echo "provision-ffmpeg: dependency gate passed — @rpath, /System/Library, /usr/lib only"
 }
 
@@ -308,7 +326,7 @@ assert_android_dependencies() {
         )"
         if [[ -n "$offender" ]]; then
             echo "provision-ffmpeg: $(basename "$library") needs a non-system library:" >&2
-            printf '  %s\n' $offender >&2
+            printf '  %s\n' "$offender" >&2
             exit 1
         fi
     done
@@ -339,10 +357,12 @@ EOF
             # Loaded-at-runtime DLLs (d3d11, the Media Foundation set) do not
             # appear here: FFmpeg resolves those with LoadLibrary, which is why
             # the import table is this short.
-            allowed="KERNEL32|msvcrt|USER32|ADVAPI32|ole32|OLEAUT32|SHELL32|WS2_32|Secur32|CRYPT32|ncrypt|bcrypt|d3d11|dxgi|mf[a-z]*|mfplat|mfuuid|av(codec|format|util|filter)-[0-9]+|sw(scale|resample)-[0-9]+"
-            for f in /v/bin/*.dll; do
-                bad="$(x86_64-w64-mingw32-objdump -p "$f" | sed -n "s/^\s*DLL Name: //p" |
-                       grep -viE "^($allowed)\.dll$" || true)"
+            x86_64-w64-mingw32-objdump -p /v/bin/avcodec-*.dll | grep -E "[[:space:]]av_dxv_texture$"
+            allowed="GDI32|SHLWAPI|KERNEL32|msvcrt|USER32|ADVAPI32|ole32|OLEAUT32|SHELL32|WS2_32|WSOCK32|Secur32|CRYPT32|ncrypt|bcrypt|d3d11|dxgi|mf[a-z]*|mfplat|mfuuid|av(codec|format|util|filter|device)-[0-9]+|sw(scale|resample)-[0-9]+"
+            for f in /v/bin/*.dll /v/bin/ffmpeg.exe /v/bin/ffprobe.exe; do
+                imports="$(x86_64-w64-mingw32-objdump -p "$f" | sed -n "s/^\s*DLL Name: //p")"
+                [ -n "$imports" ] || { echo "No imports in $f" >&2; exit 1; }
+                bad="$(grep -viE "^($allowed)\.dll$" <<<"$imports" || true)"
                 if [ -n "$bad" ]; then
                     echo "$(basename "$f") imports a non-system DLL:" >&2
                     echo "$bad" >&2
@@ -351,11 +371,18 @@ EOF
             done
             ;;
         *)
-            allowed="libc|libm|libpthread|libdl|librt|libz|libatomic|libav(codec|format|util|filter)|libsw(scale|resample)"
-            for f in /v/lib/*.so.*; do
+            readelf -W --dyn-syms /v/lib/libavcodec.so | grep -E "GLOBAL +DEFAULT +[0-9]+ +av_dxv_texture(@@LIBAVCODEC_[0-9]+)?$"
+            allowed="libc|libm|libpthread|libdl|librt|libz|libatomic|libstdc\+\+|libgcc_s|libav(codec|format|util|filter|device)|libsw(scale|resample)"
+            system="^($allowed)\.so(\.[0-9]+)*$"
+            if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
+                # glibc ships the loader and the vector math part of -lm in libc6.
+                system+="|^(libmvec\.so\.1|ld-linux-x86-64\.so\.2)$"
+            fi
+            for f in /v/lib/*.so.* /v/bin/ffmpeg /v/bin/ffprobe; do
                 [ -L "$f" ] && continue
-                bad="$(readelf -d "$f" | sed -n "s/.*NEEDED.*\[\(.*\)\]/\1/p" |
-                       grep -vE "^($allowed)\.so" || true)"
+                imports="$(readelf -d "$f" | sed -n "s/.*NEEDED.*\[\(.*\)\]/\1/p")"
+                [ -n "$imports" ] || { echo "No imports in $f" >&2; exit 1; }
+                bad="$(grep -vE "$system" <<<"$imports" || true)"
                 if [ -n "$bad" ]; then
                     echo "$(basename "$f") needs a non-system library:" >&2
                     echo "$bad" >&2
@@ -377,7 +404,8 @@ download() {
     local target="$1"
     local name="ffmpeg-$ARTIFACT-$target-lgpl-shared.tar.zst"
     local tmp
-    tmp="$(mktemp -d)"
+    mkdir -p "$ROOT/tmp"
+    tmp="$(mktemp -d "$ROOT/tmp/ffmpeg-download.XXXXXXXX")"
     SCRATCH="$tmp"
 
     echo "provision-ffmpeg: fetching $BASE/$name"
@@ -414,95 +442,30 @@ download() {
 # only place it exists.
 
 configure_flags() {
-    # Shared by every target. Component whitelist first, so a codec that is
-    # not on it cannot enter the shipped binary by way of a default.
     local flags=(
-        --enable-shared --disable-static
-        --disable-gpl --disable-nonfree
-        --disable-programs --disable-doc --disable-avdevice
-        --disable-everything
-        # Without this, configure links whatever it finds on the BUILD box.
-        # It found Homebrew's libX11 and put /opt/homebrew/... into all six
-        # macOS dylibs — an artifact that only loads on the machine that made
-        # it. Nothing is linked unless it is named below.
-        --disable-autodetect
-        # Compressed container headers: Matroska's zlib track compression and
-        # MOV's `cmvd`. Both are system libraries on every target we ship.
-        --enable-zlib
-        # NOT image2 — deliberately, and it is the app that decides this:
-        # `probe_import` reaches its dedicated still reader ONLY when the
-        # container probe FAILS, so a libavformat that opens a PNG would
-        # reclassify a still import as `video`.
-        #
-        # wav, aiff and caf ARE here since 2026-09-05. They were left out for
-        # the same reason (a libavformat that opens a WAVE renames the probe's
-        # codec from `lpcm` to `pcm_s16le`), on the assumption that every
-        # WAVE consumer took `hound`'s fast path — which the audio engine
-        # takes on the file's EXTENSION, and a blob in the store has none
-        # (`pmck/Element/<id>/original`). A kit whose pad samples are WAVs
-        # therefore reached libavformat and found no demuxer, and one pad the
-        # engine could not open cost the whole project (redshift `_10`'s
-        # finding 8). The probe keeps its `lpcm` vocabulary on its own side.
-        --enable-demuxer=nut,mov,matroska,avi,webm_dash_manifest,mp3,aac,flac,ogg,wav,aiff,caf
-        # `MuxFormat` is Mp4 or Mov; there is no WAVE output to write.
-        --enable-muxer=mov,mp4,ipod
-        # `alac` rides in with `caf`: an Apple recorder's CAF is as often ALAC as
-        # it is PCM, and a demuxer that opens a container whose codec it cannot
-        # decode is a worse answer than no demuxer.
-        --enable-decoder=h264,hevc,prores,ffv1,rawvideo,vp8,vp9,av1,mjpeg,aac,mp3,flac,vorbis,opus,alac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_u8,pcm_s8,pcm_alaw,pcm_mulaw
-        --enable-filter=scale,format,tonemap,yadif,aresample,aformat,anull,null
-        --enable-parser=h264,hevc,aac,aac_latm,mpegaudio,flac,vorbis,opus,vp8,vp9,av1,mjpeg
-        --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,extract_extradata,vp9_superframe
-        --enable-protocol=file
+        --enable-shared --disable-static --disable-doc --disable-autodetect
+        --disable-gpl --disable-nonfree --disable-version3 --enable-zlib
     )
-    case "$1" in
-    *-apple-darwin)
+    if [[ "$1" == aarch64-* || "$1" == arm*-* ]]; then flags+=(--disable-arm-crc); fi
+    # Since FFmpeg 9.1, GPL-licensed aarch64/crc.S also emits PMULL code
+    # independently of ARM CRC. Both features must be off for an empty object.
+    if [[ "$1" == aarch64-* ]]; then flags+=(--disable-pmull); fi
+    if [[ "$1" == *-linux-android ]]; then
+        # The Android consumer does not distribute programs or libavdevice.
         flags+=(
-            --enable-videotoolbox --enable-audiotoolbox
-            --enable-bzlib
-            --install-name-dir=@rpath
-            --enable-encoder=h264_videotoolbox,hevc_videotoolbox,prores_videotoolbox,aac_at,aac,pcm_s16le
-            # av1_videotoolbox is NOT decoration: libavcodec's own `av1`
-            # decoder is hwaccel-only (no software path without dav1d, which
-            # ruling 3 does not enable), so without this hwaccel an AV1 file
-            # cannot be decoded at all rather than merely decoded slowly.
-            --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,prores_videotoolbox,vp9_videotoolbox,av1_videotoolbox
+            --disable-everything --disable-programs --disable-avdevice
+            "--enable-demuxer=nut,mov,matroska,avi,webm_dash_manifest,mp3,aac,flac,ogg,wav,aiff,caf"
+            "--enable-muxer=mov,mp4,ipod"
+            "--enable-decoder=h264,hevc,prores,ffv1,rawvideo,vp8,vp9,av1,mjpeg,aac,mp3,flac,vorbis,opus,alac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_u8,pcm_s8,pcm_alaw,pcm_mulaw"
+            "--enable-filter=scale,format,tonemap,yadif,aresample,aformat,anull,null"
+            "--enable-parser=h264,hevc,aac,aac_latm,mpegaudio,flac,vorbis,opus,vp8,vp9,av1,mjpeg"
+            "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,extract_extradata,vp9_superframe"
+            --enable-protocol=file
         )
-        ;;
-    *-windows-*)
-        flags+=(
-            --enable-mediafoundation --enable-d3d11va
-            # NVDEC/NVENC. The shipping Windows target is NVIDIA, and
-            # `libavcodec/nvdec.c` pipelines properly where the VideoToolbox
-            # hwaccel does not. Neither needs `--enable-nonfree`: configure
-            # asks only for `ffnvcodec` (MIT headers) and dlopen, so the LGPL
-            # posture is unchanged and no NVIDIA library is linked or shipped.
-            # D3D11VA stays as the answer on an Intel or AMD machine.
-            --enable-ffnvcodec --enable-cuvid --enable-nvdec --enable-nvenc
-            --enable-encoder=h264_nvenc,hevc_nvenc,av1_nvenc,h264_mf,hevc_mf,aac_mf,prores_ks,aac,pcm_s16le
-            # The standalone CUVID decoders alongside the nvdec hwaccels: the
-            # hwaccels are the integrated path, these are the fallback when a
-            # driver offers one and not the other.
-            --enable-decoder=h264_cuvid,hevc_cuvid,vp9_cuvid,av1_cuvid
-            # Both spellings of each: upstream gates the implementing object
-            # (dxva2_h264.o …) on the NON-"2" config, so enabling only the "2"
-            # variant links a decoder that references a hwaccel nobody built.
-            --enable-hwaccel=h264_nvdec,hevc_nvdec,vp9_nvdec,av1_nvdec,h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,vp9_d3d11va,vp9_d3d11va2,av1_d3d11va,av1_d3d11va2
-        )
-        ;;
-    *-linux-android)
-        # Same headers, no platform codec — the Linux posture, for the same
-        # reason: MediaCodec/JNI hwaccel is E1's ruling and would drag
-        # libmediandk into the dependency gate. `--enable-jni` is deliberately
-        # absent.
-        #
-        # Every tool is the NDK's, addressed through the API-level wrapper, so
-        # the sysroot and the target triple come from the wrapper rather than
-        # from --sysroot/--extra-cflags we would have to keep in step.
         local bin
         bin="$(ndk_bin)"
         flags+=(
-            --enable-encoder=aac,pcm_s16le
+            "--enable-encoder=aac,pcm_s16le"
             --enable-cross-compile
             --target-os=android
             --arch=aarch64
@@ -512,50 +475,103 @@ configure_flags() {
             --ranlib="$bin/llvm-ranlib"
             --strip="$bin/llvm-strip"
         )
-        ;;
-    *)
-        # Linux is the CI compile target only: same headers, no platform codec.
-        flags+=(--enable-encoder=aac,pcm_s16le)
-        ;;
-    esac
+    else
+        # All built-in LGPL components except the exclusions below. In 9.1
+        # these filters, ARM CRC and ARM AC-3 pull in GPL sources by default.
+        flags+=(
+            --disable-ffplay --disable-debug "--disable-filter=perlin,codecview,removegrain"
+            --disable-decoder=vvc --disable-parser=vvc --disable-demuxer=vvc
+            --pkg-config-flags=--static
+            --enable-libdav1d --enable-libmp3lame --enable-libvpx --enable-libopus
+            --enable-libwebp --enable-libsnappy --enable-libzimg --enable-libfreetype
+            --enable-libharfbuzz --enable-libfribidi --enable-libass --enable-libsrt
+        )
+        case "$1" in
+        *-apple-darwin)
+            flags+=(
+                --enable-videotoolbox --enable-audiotoolbox --enable-avfoundation
+                --enable-appkit --enable-coreimage --enable-metal --enable-securetransport
+                --enable-bzlib --enable-iconv --install-name-dir=@rpath
+                "--disable-encoder=ac3,ac3_fixed,eac3" "--disable-decoder=ac3,ac3_fixed,eac3"
+                "--extra-ldexeflags=-Wl,-rpath,@loader_path/../lib,-rpath,@loader_path/../Frameworks"
+                "--extra-libs=-lc++ -liconv"
+            )
+            ;;
+        *-windows-*)
+            flags+=(
+                --enable-cross-compile --cross-prefix=x86_64-w64-mingw32-
+                --arch=x86_64 --target-os=mingw32 --enable-mediafoundation --enable-d3d11va
+                --enable-dxva2 --enable-d3d12va --enable-schannel --enable-ffnvcodec
+                --enable-nvenc --enable-amf --disable-cuvid --disable-nvdec --disable-indev=vfwcap
+                --extra-ldflags=-static-libgcc "--extra-libs=-lstdc++ -lwinpthread -lws2_32"
+            )
+            ;;
+        *) flags+=("--extra-libs=-lstdc++ -lm") ;;
+        esac
+    fi
     printf '%s\n' "${flags[@]}"
 }
 
+fetch_libraries() {
+    local target="$1" cache="$ROOT/tmp/ffmpeg-src" name version url digest archive
+    mkdir -p "$cache"
+    while read -r name version url digest archive; do
+        case "$name" in
+            '#'*|'') continue ;;
+            nv|amf) [[ "$target" == *-windows-* ]] || continue ;;
+        esac
+        if [[ ! -f "$cache/$archive" ]]; then
+            fetch "$url" "$cache/$archive.part"
+            mv "$cache/$archive.part" "$cache/$archive"
+        fi
+        if [[ "$(sha256_of "$cache/$archive")" != "$digest" ]]; then
+            echo "provision-ffmpeg: $name $version source digest mismatch" >&2
+            exit 1
+        fi
+    done < "$SOURCE_MANIFEST"
+}
+
 # The pinned source tree, verified by digest. `--build` is the only caller.
-source_tree() {
+prepare_source() {
+    local destination="$1"
+    mkdir "$destination"
     if [[ -n "${FFMPEG_SOURCE_DIR:-}" ]]; then
-        echo "$FFMPEG_SOURCE_DIR"
+        cp -R "$FFMPEG_SOURCE_DIR/." "$destination/"
         return
     fi
     local cache="$ROOT/tmp/ffmpeg-src"
     mkdir -p "$cache"
     local tarball="$cache/ffmpeg-$VERSION.tar.xz"
+    local candidate="$tarball"
     if [[ ! -f "$tarball" ]]; then
+        # The final name is given only to verified bytes: an interrupted
+        # download must not fail the digest on every later run.
+        candidate="$tarball.part"
         echo "provision-ffmpeg: fetching $FFMPEG_SOURCE_URL" >&2
-        fetch "$FFMPEG_SOURCE_URL" "$tarball"
+        fetch "$FFMPEG_SOURCE_URL" "$candidate"
     fi
     local got
-    got="$(sha256_of "$tarball")"
+    got="$(sha256_of "$candidate")"
     if [[ "$got" != "$FFMPEG_SOURCE_SHA256" ]]; then
         echo "provision-ffmpeg: FFmpeg source digest mismatch" >&2
         echo "  pinned  $FFMPEG_SOURCE_SHA256" >&2
         echo "  fetched $got" >&2
         exit 1
     fi
-    [[ -d "$cache/ffmpeg-$VERSION" ]] || tar xf "$tarball" -C "$cache"
-    echo "$cache/ffmpeg-$VERSION"
+    if [[ "$candidate" != "$tarball" ]]; then mv "$candidate" "$tarball"; fi
+    tar xf "$tarball" -C "$destination" --strip-components=1
 }
 
-# macOS dylibs install as `@rpath/libavcodec.62.dylib`, so THAT name has to be
+# macOS dylibs install as `@rpath/libavcodec.63.dylib`, so THAT name has to be
 # the real file in `Contents/Frameworks` — Tauri copies each framework entry by
-# basename, and a bundled symlink would point at a `.62.28.102.` sibling the
+# basename, and a bundled symlink would point at a `.63.x.y.` sibling the
 # bundle does not carry. Collapse the three-name chain to one real file plus
 # the unversioned symlink the linker resolves `-lavcodec` through.
 flatten_dylibs() {
     local dir="$1/lib" lib real major
     for lib in "${LIBS[@]}"; do
-        real="$(ls "$dir/lib$lib".*.*.*.dylib 2>/dev/null | head -1)" || true
-        [[ -n "$real" ]] || continue
+        for real in "$dir/lib$lib".*.*.*.dylib; do break; done
+        [[ -f "$real" ]] || continue
         major="$(basename "$real" | sed -E "s/^lib$lib\.([0-9]+)\..*/\1/")"
         rm -f "$dir/lib$lib.$major.dylib"
         mv "$real" "$dir/lib$lib.$major.dylib"
@@ -583,131 +599,83 @@ windows_import_libs() {
 
 configure_and_make() {
     local target="$1" source="$2" prefix="$3"
-    local flags=()
-    while IFS= read -r flag; do flags+=("$flag"); done < <(configure_flags "$target")
-    # A process substitution swallows its own exit status: if configure_flags
-    # died, the loop reads nothing and ./configure would run bare — autodetect
-    # on, host target, installed under the cross target's name.
-    ((${#flags[@]})) || {
-        echo "provision-ffmpeg: configure_flags produced no flags for $target" >&2
-        exit 1
-    }
-    cd "$source"
-    make distclean >/dev/null 2>&1 || true
-    ./configure --prefix="$prefix" "${flags[@]}"
-    # configure's own license verdict IS the gate: a --enable-gpl that crept
-    # in anywhere would make the shipped bundle inherit the GPL.
-    if grep -q '^CONFIG_GPL=yes' ffbuild/config.mak ||
-        grep -q '^CONFIG_NONFREE=yes' ffbuild/config.mak; then
-        echo "provision-ffmpeg: refusing a GPL/nonfree build" >&2
-        exit 1
-    fi
-    make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"
-    make install
+    shift 3
+    (cd "$SCRATCH" && bash "$ROOT/scripts/ffmpeg-build" "$target" "$source" \
+        "$ROOT/tmp/ffmpeg-src" "$prefix" "$@")
 }
 
-# Windows and Linux build in a container so the artifact does not depend on
-# whose machine made it. The image is built once and cached by Docker.
+# Linux and Windows use a disposable container. Cross tools always point at the
+# MinGW prefix, including pkg-config when it runs from a nested build system.
 cross_build() {
     local target="$1" source="$2" prefix="$3"
-    # zlib for both: `--disable-autodetect` means an absent header is a
-    # SILENT loss of Matroska header decompression, not a build failure.
-    local packages="build-essential nasm yasm pkg-config xz-utils zlib1g-dev curl ca-certificates"
-    # Extra image setup, per target. Empty for Linux.
-    local stanza=""
-    local flags=()
-    while IFS= read -r flag; do flags+=("$flag"); done < <(configure_flags "$target")
-    local platform=()
+    shift 3
+    local packages="build-essential nasm pkg-config xz-utils bzip2 zlib1g-dev"
+    packages+=" meson ninja-build cmake autoconf automake libtool python3 perl"
+    local platform=() stanza=""
     case "$target" in
-    x86_64-*-linux-*) platform=(--platform linux/amd64) ;;
-    esac
-    case "$target" in
+    x86_64-*-linux-*) platform=(--platform linux/amd64); packages+=" patchelf" ;;
+    aarch64-*-linux-*) platform=(--platform linux/arm64); packages+=" patchelf" ;;
     *-windows-*)
-        packages="$packages mingw-w64 llvm libz-mingw-w64-dev"
-        # Two things the Windows image needs, as one Docker layer.
-        #
-        # Windows has no system zlib, and Debian's mingw package ships both a
-        # static archive and an import library for a `zlib1.dll` we do not
-        # bundle; configure prefers the import library, so removing it leaves
-        # the static archive as the only candidate. The dependency gate caught
-        # this the first time round. THIRD_PARTY_NOTICES.md credits zlib.
-        #
-        # nv-codec-headers is the MIT header set NVDEC/NVENC compile against,
-        # pinned and digest-checked. Nothing from NVIDIA is linked into or
-        # shipped with the libraries — FFmpeg dlopens the driver at run time.
-        stanza="RUN rm -f /usr/x86_64-w64-mingw32/lib/libz.dll.a"
-        stanza="$stanza && curl -fsSL -o /tmp/nvh.tar.gz $NV_HEADERS_URL"
-        stanza="$stanza && echo '$NV_HEADERS_SHA256  /tmp/nvh.tar.gz' | sha256sum -c -"
-        stanza="$stanza && tar xzf /tmp/nvh.tar.gz -C /tmp"
-        stanza="$stanza && make -C /tmp/nv-codec-headers-$NV_HEADERS_VERSION"
-        stanza="$stanza PREFIX=/usr/x86_64-w64-mingw32 install"
-        # FFmpeg's configure looks for a pkg-config named with the cross
-        # prefix, and SILENTLY disables every pkg-config check when it is
-        # absent — which is how the first NVDEC build failed with "not all
-        # dependencies are satisfied: ffnvcodec" while the .pc file sat right
-        # there. PKG_CONFIG_LIBDIR rather than PKG_CONFIG_PATH, so the wrapper
-        # sees the cross prefix and nothing else: a host library must never
-        # satisfy a Windows build.
-        stanza="$stanza"$'\n'"RUN printf '%s\\n' '#!/bin/sh' 'export PKG_CONFIG_LIBDIR=/usr/x86_64-w64-mingw32/lib/pkgconfig' 'exec pkg-config \"\$@\"' > /usr/bin/x86_64-w64-mingw32-pkg-config && chmod +x /usr/bin/x86_64-w64-mingw32-pkg-config"
-        flags+=(
-            --enable-cross-compile --cross-prefix=x86_64-w64-mingw32-
-            --arch=x86_64 --target-os=mingw32
-        )
+        packages+=" g++-mingw-w64-x86-64-posix libz-mingw-w64-dev"
+        stanza="$(cat <<'DOCKER'
+RUN find /usr/x86_64-w64-mingw32/lib /usr/lib/gcc/x86_64-w64-mingw32 \
+    \( -name libstdc++.dll.a -o -name libpthread.dll.a -o -name libwinpthread.dll.a -o -name libz.dll.a \) -delete
+RUN printf '%s\n' '#!/bin/sh' 'export PKG_CONFIG_LIBDIR=/usr/x86_64-w64-mingw32/lib/pkgconfig' 'exec pkg-config "$@"' \
+    > /usr/bin/x86_64-w64-mingw32-pkg-config && chmod +x /usr/bin/x86_64-w64-mingw32-pkg-config
+DOCKER
+)"
         ;;
     esac
-
-    docker build ${platform[@]+"${platform[@]}"} -q -t "$CROSS_IMAGE-$target" - >/dev/null <<EOF
-FROM debian:bookworm-slim
+    docker build "${platform[@]+"${platform[@]}"}" -q -t "$CROSS_IMAGE-$target" - >/dev/null <<EOF
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends $packages \\
   && rm -rf /var/lib/apt/lists/*
 $stanza
 EOF
-
-    # The source is mounted read-only and copied in: configure writes into the
-    # tree, and a cross build must not leave its config behind for the next one.
-    docker run --rm ${platform[@]+"${platform[@]}"} -v "$source:/src:ro" -v "$prefix:/out" "$CROSS_IMAGE-$target" \
-        bash -c '
-            set -euo pipefail
-            cp -a /src /build && cd /build
-            make distclean >/dev/null 2>&1 || true
-            ./configure --prefix=/out "$@"
-            if grep -qE "^CONFIG_(GPL|NONFREE)=yes" ffbuild/config.mak; then
-                echo "provision-ffmpeg: refusing a GPL/nonfree build" >&2
-                exit 1
-            fi
-            make -j"$(nproc)"
-            make install
-        ' _ "${flags[@]}"
+    docker run --rm "${platform[@]+"${platform[@]}"}" \
+        -v "$source:/source:ro" -v "$ROOT/tmp/ffmpeg-src:/cache:ro" \
+        -v "$ROOT/scripts:/scripts:ro" -v "$prefix:/out" -w /work \
+        -e "FFMPEG_JOBS=${FFMPEG_JOBS:-}" "$CROSS_IMAGE-$target" \
+        bash /scripts/ffmpeg-build "$target" /source /cache /out "$@"
 }
 
 build() {
     local target="$1" package="$2"
     local prefix="$VENDOR/${target:?}"
-    local source
-    source="$(source_tree)"
+    local source change
+    mkdir -p "$ROOT/tmp"
+    SCRATCH="$(mktemp -d "$ROOT/tmp/ffmpeg-build.XXXXXXXX")"
+    source="$SCRATCH/source"
+    prepare_source "$source"
+    for change in 0001-dxv-texture.patch 0002-notchlc-alpha.patch; do
+        echo "provision-ffmpeg: applying $change"
+        patch -d "$source" -p1 -F0 -f < "$ROOT/scripts/ffmpeg-patches/$change"
+    done
+    local flags=()
+    while IFS= read -r flag; do flags+=("$flag"); done < <(configure_flags "$target")
+    ((${#flags[@]})) || { echo "No configure flags for $target" >&2; exit 1; }
+    if [[ "$target" != *-linux-android ]]; then fetch_libraries "$target"; fi
 
     rm -rf "$prefix"
     mkdir -p "$prefix"
 
     echo "provision-ffmpeg: configuring FFmpeg $VERSION (build $BUILD) for $target"
-    local host
-    host="$(host_target)"
     case "$target" in
-    "$host")
-        (configure_and_make "$target" "$source" "$prefix")
+    *-apple-darwin)
+        configure_and_make "$target" "$source" "$prefix" "${flags[@]}"
         ;;
     *-linux-android)
         # No container: the NDK is a cross toolchain that runs natively on this
         # machine, and configure's own `android` case already produces the
         # UNVERSIONED sonames Android's loader requires. The artifact therefore
-        # depends on the NDK version, which is pinned by
-        # ../ferment-cuts-android/scripts/env — recorded, not hidden.
+        # depends on the NDK that ANDROID_NDK_HOME names; the line below
+        # prints it.
         ndk_bin >/dev/null # fails loudly here rather than inside configure
         echo "provision-ffmpeg: NDK $(basename "$ANDROID_NDK_HOME"), API $ANDROID_API"
-        (configure_and_make "$target" "$source" "$prefix")
+        configure_and_make "$target" "$source" "$prefix" "${flags[@]}"
         ;;
     *)
-        cross_build "$target" "$source" "$prefix"
+        cross_build "$target" "$source" "$prefix" "${flags[@]}"
         ;;
     esac
 
@@ -737,7 +705,9 @@ package_artifact() {
     mkdir -p "$out"
     # The archive root is the target name, which is what `download`'s
     # --strip-components=1 peels back off.
-    tar --use-compress-program='zstd -19' -cf "$out/$name" -C "$VENDOR" "$target"
+    # Without this, macOS tar adds an AppleDouble `._` entry beside every file,
+    # and other systems unpack those as files.
+    COPYFILE_DISABLE=1 tar --use-compress-program='zstd -19' -cf "$out/$name" -C "$VENDOR" "$target"
     (cd "$out" && sha256_of "$name" | awk -v n="$name" '{print $1 "  " n}' >"$name.sha256")
     echo "provision-ffmpeg: packaged $out/$name ($(du -h "$out/$name" | cut -f1))"
     cat "$out/$name.sha256"
@@ -764,7 +734,13 @@ main() {
         shift
     done
     [[ -n "$target" ]] || target="$(host_target)"
+    check_target "$target"
+    if [[ "$package" == "yes" && -n "${FFMPEG_SOURCE_DIR:-}" ]]; then
+        echo "provision-ffmpeg: --package needs the pinned source: unset FFMPEG_SOURCE_DIR, whose digest is not checked" >&2
+        exit 1
+    fi
 
+    if [[ "$target" != *-linux-android ]]; then LIBS+=(avdevice); fi
     mkdir -p "$VENDOR"
     # The shell's own name for it, as for ROOT: globs and GNU tar's
     # extraction -C read a backslash as an escape, and a Windows-form

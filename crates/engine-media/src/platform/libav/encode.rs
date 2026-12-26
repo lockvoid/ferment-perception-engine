@@ -245,7 +245,14 @@ impl LibavEncoder {
         // MediaCodec encoder refused, which is why this is a conversion and not
         // a zero-copy wrap.
         let cpu = match &frame.buffer {
+            #[cfg(windows)]
+            FrameBuffer::D3d11(_) => {
+                return Err(crate::VideoError::UnsupportedCodec(
+                    "The software encoder cannot read shared D3D11 planes".into(),
+                ));
+            }
             FrameBuffer::Cpu(cpu) => cpu.to_bgra8(),
+            FrameBuffer::Blocks(blocks) => blocks.to_bgra8(frame.width, frame.height)?,
             FrameBuffer::Yuv420(_) | FrameBuffer::Ycbcr(_) => frame.to_cpu_rgb()?.to_bgra8(),
             #[cfg(target_os = "macos")]
             FrameBuffer::MacOS(_) => frame.to_cpu_rgb()?.to_bgra8(),

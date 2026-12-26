@@ -263,9 +263,15 @@ impl VideoFrame {
         let buffer = match &self.buffer {
             FrameBuffer::Cpu(_) | FrameBuffer::Yuv420(_) => rotate_owned(self.buffer.clone())?,
             // A GPU applies the display matrix as it converts the planes.
-            FrameBuffer::Ycbcr(_) => {
+            #[cfg(windows)]
+            FrameBuffer::D3d11(_) => {
                 return Err(VideoError::UnsupportedCodec(
-                    "Y'CbCr planes turn where a GPU converts them".into(),
+                    "Apply the display matrix on the GPU to D3D11 planes".into(),
+                ));
+            }
+            FrameBuffer::Ycbcr(_) | FrameBuffer::Blocks(_) => {
+                return Err(VideoError::UnsupportedCodec(
+                    "Planes and blocks turn where a GPU converts them".into(),
                 ));
             }
             #[cfg(target_os = "macos")]

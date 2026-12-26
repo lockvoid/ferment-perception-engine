@@ -1,7 +1,7 @@
 //! One line of build-script glue: tell the binary being linked where the
 //! vendored FFmpeg dylibs are.
 //!
-//! `scripts/provision-ffmpeg` installs them with `@rpath/libavcodec.62.dylib`
+//! `scripts/provision-ffmpeg` installs them with `@rpath/libavcodec.63.dylib`
 //! install names, because the shipped macOS app resolves them out of
 //! `Contents/Frameworks`. A `cargo test` or `cargo run` binary has no bundle,
 //! so without an rpath of its own dyld searches `/usr/local/lib`, finds

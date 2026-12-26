@@ -19,10 +19,10 @@ exceptions = [
     # dedication) but not on the allow list, and putting it there would let it
     # in everywhere. The libav* LIBRARIES are not crates and not cargo-deny's
     # business: they are LGPL-2.1-or-later, linked dynamically, and carried by
-    # crates/engine-processors/notices/THIRD_PARTY_NOTICES.md. Version-scoped
-    # so an upgrade of either crate is re-audited.
-    { name = "ffmpeg-next", version = "=9.0.0", allow = ["WTFPL"] },
-    { name = "ffmpeg-sys-next", version = "=9.0.0", allow = ["WTFPL"] },
+    # the root THIRD_PARTY_NOTICES.md. Version-scoped so an upgrade of either
+    # crate is re-audited.
+    { name = "ffmpeg-next", version = "=9.1.0", allow = ["WTFPL"] },
+    { name = "ffmpeg-sys-next", version = "=9.1.1", allow = ["WTFPL"] },
     # UniFFI and its macro/meta crates are MPL-2.0: file-level copyleft on
     # THEIR sources, which we neither modify nor redistribute as source. The
     # generated Kotlin is ours. Version-scoped so an upgrade is re-audited

@@ -1,7 +1,7 @@
 //! Source audio packets for a picture-only render. The packet bytes and codec
 //! parameters stay in their original format; only container time/trim changes.
 //! PCM may be cut at complete sample-frame byte boundaries, without conversion.
-use super::{check_av, init};
+use super::{check_av, input::Input};
 use crate::{MediaTime, Result, StreamInfo, TimeBase, VideoError};
 use ffmpeg_next::{
     codec::{
@@ -67,7 +67,7 @@ impl AudioPassthroughPacket {
 }
 
 pub struct AudioPassthroughReader {
-    input: ffmpeg_next::format::context::Input,
+    input: Input,
     track: AudioPassthroughTrack,
     window_start: i64,
     selected_start: i64,
@@ -93,14 +93,12 @@ impl AudioPassthroughReader {
         start: MediaTime,
         duration: MediaTime,
     ) -> Result<Option<Self>> {
-        init()?;
         if stream.kind != crate::MediaKind::Audio {
             return Err(VideoError::InvalidData(
                 "passthrough source is not an audio track".into(),
             ));
         }
-        let mut input =
-            ffmpeg_next::format::input(source).map_err(|e| VideoError::Demux(e.to_string()))?;
+        let mut input = Input::path(source)?;
         let raw_stream = input
             .stream(stream.index as usize)
             .ok_or_else(|| VideoError::InvalidData("source audio track vanished".into()))?;
@@ -171,11 +169,8 @@ impl AudioPassthroughReader {
         } else {
             None
         };
-        let metadata = raw_stream
-            .metadata()
-            .iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
+        // SAFETY: the open input owns this dictionary.
+        let metadata = unsafe { super::probe::tags((*raw_stream.as_ptr()).metadata) };
         let disposition = unsafe { (*raw_stream.as_ptr()).disposition };
         let track = AudioPassthroughTrack {
             parameters,
@@ -197,6 +192,7 @@ impl AudioPassthroughReader {
                 )
             })?;
         }
+        input.check()?;
         Ok(Some(Self {
             input,
             track,
@@ -230,6 +226,7 @@ impl AudioPassthroughReader {
             let mut packet = Packet::empty();
             let status =
                 unsafe { ffi::av_read_frame(self.input.as_mut_ptr(), packet.as_mut_ptr()) };
+            self.input.check()?;
             check()?;
             if status == ffi::AVERROR_EOF {
                 self.finished = true;
@@ -329,11 +326,24 @@ impl AudioPassthroughReader {
                 // timestamp becomes the MOV edit-list head trim; a shortened
                 // terminal duration bounds its audible tail without re-encoding.
                 packet.set_duration(clip_end - pts);
-                set_skip_samples(
-                    &mut packet,
-                    old_front.max(u32::try_from(front).map_err(|_| overflow())?),
-                    old_back.max(u32::try_from(back).map_err(|_| overflow())?),
-                )?;
+                // With skip side data, FFmpeg 9.1's MOV muxer restores a full
+                // AAC frame in the sample table and trims only the edit list.
+                // For a delayed track the demuxer counts the empty edit in
+                // that limit, exposing padding. Keep a new tail-only cut in
+                // the packet duration and preserve any original skips.
+                let delayed_tail = back > 0
+                    && self.selected_start > self.window_start
+                    && self.track.parameters.id() == ffmpeg_next::codec::Id::AAC
+                    && front == 0
+                    && old_front == 0
+                    && old_back == 0;
+                if !delayed_tail {
+                    set_skip_samples(
+                        &mut packet,
+                        old_front.max(u32::try_from(front).map_err(|_| overflow())?),
+                        old_back.max(u32::try_from(back).map_err(|_| overflow())?),
+                    )?;
+                }
             }
             packet.set_pts(
                 packet
@@ -416,4 +426,27 @@ fn set_skip_samples(packet: &mut Packet, start: u32, end: u32) -> Result<()> {
     bytes[4..8].copy_from_slice(&end.to_le_bytes());
     bytes[8..].fill(0);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_track_name_that_is_not_utf8_is_carried_as_replacement_characters() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/hostile")
+            .join("title-f0.mkv");
+        let info = super::super::probe(&path).unwrap();
+        let second = MediaTime::new(1, TimeBase::SECONDS);
+        let reader = AudioPassthroughReader::open(&path, &info.streams[0], MediaTime::ZERO, second)
+            .unwrap()
+            .unwrap();
+        let tag = |key: &str| {
+            let tags = &reader.track().metadata;
+            tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        };
+        assert_eq!(tag("title"), Some("\u{FFFD}"));
+        assert_eq!(tag("language"), Some("fre"));
+    }
 }

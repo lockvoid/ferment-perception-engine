@@ -1,6 +1,7 @@
 //! write_proxy SOURCE OUT.mov [SHORT_EDGE]: an editing proxy, timed.
 use ferment_engine_media::MediaInput;
-use ferment_engine_media::platform::libav::write_proxy;
+use ferment_engine_media::platform::libav::{ProxyPlan, write_proxy};
+use futures_executor::block_on;
 use std::io::{self, Read, Seek, SeekFrom};
 
 struct File(std::fs::File, u64);
@@ -32,13 +33,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::fs::File::open(source)?;
     let length = file.metadata()?.len();
     let started = std::time::Instant::now();
-    let report = write_proxy(
+    let report = block_on(write_proxy(
         Box::new(File(file, length)),
         0,
         std::path::Path::new(output),
-        short_edge,
+        ProxyPlan::preferred(short_edge),
         &mut |_| true,
-    )?;
+    ))?;
     println!("{report:?} in {:.2} s", started.elapsed().as_secs_f64());
     Ok(())
 }

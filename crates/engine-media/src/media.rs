@@ -37,11 +37,70 @@ pub enum ProResProfile {
     Unknown,
 }
 
+/// Texture layout from the MOV sample entry. Some demuxers expose only
+/// the tag for Hap R and Hap HDR, with no registered decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HapFormat {
+    Hap,
+    Alpha,
+    Q,
+    QAlpha,
+    AlphaOnly,
+    R,
+    Hdr,
+}
+
+impl HapFormat {
+    pub fn from_tag(tag: [u8; 4]) -> Option<Self> {
+        Some(match &tag {
+            b"Hap1" => Self::Hap,
+            b"Hap5" => Self::Alpha,
+            b"HapY" => Self::Q,
+            b"HapM" => Self::QAlpha,
+            b"HapA" => Self::AlphaOnly,
+            b"Hap7" => Self::R,
+            b"HapH" => Self::Hdr,
+            _ => return None,
+        })
+    }
+
+    /// Alpha-only textures display as opaque grayscale.
+    pub fn has_alpha(self) -> bool {
+        matches!(self, Self::Alpha | Self::QAlpha | Self::R)
+    }
+}
+
+/// The DXV layout is signalled inside a packet, separately from the MOV tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DxvFormat {
+    Dxt1,
+    Dxt5,
+    Ycg6,
+    Yg10,
+}
+
+impl DxvFormat {
+    pub fn from_tag(tag: [u8; 4]) -> Option<Self> {
+        Some(match &tag {
+            b"DXT1" => Self::Dxt1,
+            b"DXT5" => Self::Dxt5,
+            b"YCG6" => Self::Ycg6,
+            b"YG10" => Self::Yg10,
+            _ => return None,
+        })
+    }
+
+    pub fn has_alpha(self) -> bool {
+        matches!(self, Self::Dxt5 | Self::Yg10)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Codec {
     H264,
     Hevc,
     ProRes(ProResProfile),
+    Hap(HapFormat),
     Aac,
     Mp3,
     Vp8,
@@ -62,7 +121,13 @@ impl Codec {
     pub fn is_video(&self) -> bool {
         matches!(
             self,
-            Self::H264 | Self::Hevc | Self::ProRes(_) | Self::Vp8 | Self::Vp9 | Self::Av1
+            Self::H264
+                | Self::Hevc
+                | Self::ProRes(_)
+                | Self::Hap(_)
+                | Self::Vp8
+                | Self::Vp9
+                | Self::Av1
         )
     }
 }
@@ -359,8 +424,39 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Coded and displayed field order from the video headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FieldOrder {
+    #[default]
+    Unknown,
+    Progressive,
+    TopFirst,
+    BottomFirst,
+    TopCodedBottomDisplayedFirst,
+    BottomCodedTopDisplayedFirst,
+}
+
+impl FieldOrder {
+    pub fn is_interlaced(self) -> bool {
+        !matches!(self, Self::Unknown | Self::Progressive)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamInfo {
+    /// The container codec tag in file byte order, or zero if absent.
+    pub codec_tag: [u8; 4],
+    /// A recognized DXV packet layout, when available.
+    pub dxv: Option<DxvFormat>,
+    /// Whether the decoded video format carries an alpha channel.
+    pub has_alpha: bool,
+    /// The picture is RGB, including compressed RGB textures.
+    pub is_rgb: bool,
+    /// True for independently addressable texture frames.
+    pub all_keyframes: bool,
+    /// A single-frame GIF, APNG or WebP. Album art keeps MediaKind::Picture.
+    pub still: bool,
+    pub field_order: FieldOrder,
     pub index: u32,
     pub kind: MediaKind,
     pub codec: Codec,

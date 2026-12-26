@@ -3,10 +3,11 @@
 //! BEFORE probing, which the upstream convenience constructor cannot do.
 
 use std::ffi::{c_char, c_int};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
@@ -16,33 +17,66 @@ use crate::{MediaInput, Result, VideoError};
 
 const BUFFER_BYTES: usize = 32 * 1024;
 
-pub(super) struct Input {
+pub(in crate::platform) struct Input {
     inner: ffmpeg_next::format::context::Input,
-    source: Origin,
+    source: Source,
+    pending: Option<ffmpeg_next::Packet>,
 }
 
-#[derive(Clone)]
-enum Origin {
-    Path(PathBuf),
-    Stream(Source),
+/// Keep the same file handle across probes, seeks and decoder retries.
+struct FileInput {
+    file: File,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
-impl Origin {
-    fn open(self) -> Result<Input> {
-        match self {
-            Self::Path(path) => Input::path(&path),
-            Self::Stream(source) => Input::open(source),
+impl Read for FileInput {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buffer)
+    }
+}
+
+impl Seek for FileInput {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+impl MediaInput for FileInput {
+    fn byte_len(&self) -> u64 {
+        self.size
+    }
+
+    fn validate(&mut self) -> io::Result<()> {
+        let metadata = self.file.metadata()?;
+        if metadata.len() != self.size || metadata.modified().ok() != self.modified {
+            return Err(io::Error::other("media file changed while reading"));
         }
+        Ok(())
     }
 }
 
 impl Input {
-    pub(super) fn path(path: &Path) -> Result<Self> {
-        super::init()?;
-        Ok(Self {
-            inner: ffmpeg_next::format::input(path)
-                .map_err(|error| VideoError::Demux(format!("{}: {error}", path.display())))?,
-            source: Origin::Path(path.to_owned()),
+    pub(in crate::platform) fn path(path: &Path) -> Result<Self> {
+        let open = || {
+            let file = File::open(path)?;
+            let metadata = file.metadata()?;
+            Self::stream(Box::new(FileInput {
+                file,
+                size: metadata.len(),
+                modified: metadata.modified().ok(),
+            }))
+        };
+        open().map_err(|error| {
+            let message = format!("{}: {error}", path.display());
+            match error {
+                VideoError::Io(source) => VideoError::Io(io::Error::new(source.kind(), message)),
+                VideoError::UnsupportedCodec(codec) => {
+                    VideoError::UnsupportedCodec(format!("{}: {codec}", path.display()))
+                }
+                VideoError::InvalidData(_) => VideoError::InvalidData(message),
+                _ => VideoError::Demux(message),
+            }
         })
     }
 
@@ -86,10 +120,8 @@ impl Input {
         }
         let mut options = Dictionary::new();
         options.set("protocol_whitelist", "");
-        options.set(
-            "format_whitelist",
-            "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,nut,mp3,wav,flac,ogg,aac,aiff",
-        );
+        options.set("format_whitelist", super::policy::FORMATS);
+        options.set("codec_whitelist", super::policy::whitelist());
         options.set("max_streams", "32");
         // SAFETY: open owns raw on success and frees/nulls it on failure.
         // CUSTOM_IO leaves pb caller-owned. Reclaim unconsumed options.
@@ -112,36 +144,163 @@ impl Input {
         // the format before dropping custom IO, including its current buffer.
         let mut input = Self {
             inner: unsafe { ffmpeg_next::format::context::Input::wrap_with_custom_io(raw, custom) },
-            source: Origin::Stream(source),
+            source,
+            pending: None,
         };
+        if input.format().name() == "mpeg" {
+            // MPEG-PS can store several pictures in a packet with only one
+            // PTS. Ask the demuxer to reconstruct missing PTS from DTS.
+            // SAFETY: this open context is exclusively owned by the worker.
+            unsafe { (*input.as_mut_ptr()).flags |= ffi::AVFMT_FLAG_GENPTS };
+        }
         // SAFETY: live input with no per-stream option dictionaries.
         let status = unsafe { ffi::avformat_find_stream_info(input.as_mut_ptr(), ptr::null_mut()) };
         input.check()?;
+        super::policy::check(&input)?;
         super::check_av("avformat_find_stream_info(stream)", status)?;
         Ok(input)
     }
 
     pub(super) fn check(&mut self) -> Result<()> {
-        if let Origin::Stream(source) = &mut self.source {
-            source.check()?;
+        self.source.check()?;
+        Ok(())
+    }
+
+    /// Own each packet separately so skipped audio and metadata packets are
+    /// released before the next read. A verified seek may supply the first one.
+    pub(super) fn read_packet(&mut self, index: usize) -> Result<Option<ffmpeg_next::Packet>> {
+        self.check()?;
+        if let Some(packet) = self.pending.take() {
+            debug_assert_eq!(packet.stream(), index);
+            return Ok(Some(packet));
         }
+        loop {
+            let mut packet = ffmpeg_next::Packet::empty();
+            let result = packet.read(&mut self.inner);
+            self.check()?;
+            match result {
+                Ok(()) if packet.stream() == index => return Ok(Some(packet)),
+                Ok(()) => continue,
+                Err(ffmpeg_next::Error::Eof) => return Ok(None),
+                Err(error) => return super::check_av("av_read_frame", error.into()).map(|_| None),
+            }
+        }
+    }
+
+    /// The stream's first time in its own ticks, or zero when it states none.
+    pub(super) fn start_time(&self, index: usize) -> i64 {
+        self.stream(index)
+            .map(|stream| stream.start_time())
+            .filter(|start| *start != ffi::AV_NOPTS_VALUE)
+            .unwrap_or(0)
+    }
+
+    pub(super) fn seek_video(&mut self, index: usize, target: crate::MediaTime) -> Result<()> {
+        use ffi::AVFieldOrder::{AV_FIELD_PROGRESSIVE, AV_FIELD_UNKNOWN};
+        self.pending = None;
+        self.check()?;
+        let stream = self
+            .stream(index)
+            .ok_or_else(|| VideoError::InvalidData("missing stream".into()))?;
+        let start = self.start_time(index);
+        let parameters = stream.parameters();
+        // SAFETY: the stream retains the live parameters.
+        let raw = unsafe { &*parameters.as_ptr() };
+        // SAFETY: a four-byte field of the same parameters. The file sets it,
+        // and the bindings' enum does not name every value.
+        let field_order = unsafe {
+            (&raw const (*parameters.as_ptr()).field_order)
+                .cast::<i32>()
+                .read()
+        };
+        let mut at = target.value;
+        if raw.codec_id == ffi::AVCodecID::AV_CODEC_ID_DVVIDEO
+            || (field_order != AV_FIELD_UNKNOWN as i32
+                && field_order != AV_FIELD_PROGRESSIVE as i32)
+        {
+            // bwdif needs the previous picture even in all-intra formats.
+            let step = super::probe::frame_rate(&stream).map_or(1, |(num, den)| {
+                target.time_base.ticks_for(f64::from(den) / f64::from(num))
+            });
+            at = at.saturating_sub(step.max(1)).max(start);
+        }
+        let format = self.format();
+        let animation = matches!(format.name(), "apng" | "gif" | "webp_anim" | "webp_pipe");
+        let mov = format.name().split(',').any(|name| name == "mov");
+        let verify = matches!(format.name(), "mpegts" | "flv" | "mpeg");
+        let mut backoff = target.time_base.ticks_for(1.).max(1);
+        while !animation && (!verify || at > start) {
+            // SAFETY: the context is live and the stream index is one of its own.
+            let status = unsafe {
+                ffi::av_seek_frame(
+                    self.as_mut_ptr(),
+                    index as i32,
+                    at,
+                    ffi::AVSEEK_FLAG_BACKWARD,
+                )
+            };
+            self.check()?;
+            if !verify {
+                super::check_av("av_seek_frame", status)?;
+                if mov && let Some(packet) = self.read_packet(index)? {
+                    // MOV indexes by decode time. Leading pictures before
+                    // a CRA require references from the previous open GOP.
+                    if packet.is_key()
+                        && packet.pts().is_some_and(|pts| pts > at)
+                        && let Some(before) = packet.dts().and_then(|dts| dts.checked_sub(1))
+                        && before >= start
+                    {
+                        // SAFETY: same live context and validated stream.
+                        let status = unsafe {
+                            ffi::av_seek_frame(
+                                self.as_mut_ptr(),
+                                index as i32,
+                                before.min(at.saturating_sub(1)),
+                                ffi::AVSEEK_FLAG_BACKWARD,
+                            )
+                        };
+                        self.check()?;
+                        super::check_av("av_seek_frame(previous GOP)", status)?;
+                    } else {
+                        self.pending = Some(packet);
+                    }
+                }
+                return Ok(());
+            }
+            // A time/byte search in unindexed transport streams can land on
+            // a delta picture. Keep the checked sync packet, or back up.
+            if status < 0 {
+                break;
+            }
+            if let Some(packet) = self.read_packet(index)?
+                && packet.is_key()
+                && packet.pts().or(packet.dts()).is_some_and(|pts| pts <= at)
+            {
+                self.pending = Some(packet);
+                return Ok(());
+            }
+            at = at.saturating_sub(backoff);
+            backoff = backoff.saturating_mul(2);
+        }
+        // APNG/GIF updates depend on preceding canvas/disposal state. Reopen
+        // over the same authorized handle, with the old demuxer idle.
+        *self = Self::open(self.source.clone())?;
         Ok(())
     }
 
     /// Probe can seek through priming/padding. Recreate the demuxer over the
     /// SAME authorized stream; don't reopen a path or guess a seek origin.
     pub(super) fn reopen(self) -> Result<Self> {
-        let Self { inner, source } = self;
+        let Self { inner, source, .. } = self;
         drop(inner);
-        source.open()
+        Self::open(source)
     }
 
     /// Retain only the original input authority for a native setup fallback.
-    /// Invoke after dropping the old demuxer; checked inputs share one cursor.
-    #[cfg(target_os = "macos")]
+    /// The old demuxer must no longer read. Checked inputs share one cursor.
     pub(super) fn reopener(&self) -> impl FnOnce() -> Result<Self> + use<> {
         let source = self.source.clone();
-        move || source.open()
+        move || Self::open(source)
     }
 }
 

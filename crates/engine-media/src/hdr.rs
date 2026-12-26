@@ -126,7 +126,7 @@ pub(crate) fn to_scene_linear(picture: &Picture, color: ColorInfo) -> Result<Cpu
     let format = CpuPixelFormat::Rgba32Float;
     let data = each_pixel(picture, color, format.bytes_per_pixel(), |light, pixel| {
         let rgba = [light[0] as f32, light[1] as f32, light[2] as f32, 1.0];
-        for (bytes, value) in pixel.chunks_exact_mut(4).zip(rgba) {
+        for (bytes, value) in pixel.as_chunks_mut::<4>().0.iter_mut().zip(rgba) {
             bytes.copy_from_slice(&value.to_le_bytes());
         }
     })?;
@@ -228,13 +228,19 @@ impl Plane<'_> {
         if self.step == bytes && self.shift == 0 {
             out[..samples * bytes].copy_from_slice(&self.data[start..start + samples * bytes]);
             if wide {
-                for word in out[..samples * 2].chunks_exact_mut(2) {
+                for word in out[..samples * 2].as_chunks_mut::<2>().0.iter_mut() {
                     let code = u16::from_le_bytes([word[0], word[1]]) & mask;
                     word.copy_from_slice(&code.to_le_bytes());
                 }
             }
         } else if wide {
-            for (index, word) in out.chunks_exact_mut(2).take(samples).enumerate() {
+            for (index, word) in out
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .take(samples)
+                .enumerate()
+            {
                 let at = start + index * self.step;
                 let code =
                     (u16::from_le_bytes([self.data[at], self.data[at + 1]]) >> self.shift) & mask;
@@ -542,8 +548,7 @@ mod tests {
         }
     }
 
-    /// Saturated cyan at the gamut boundary from a real HLG clip
-    /// (`docs/dev/evidence/gpu-decode-20261119/exact.log` in Hypr): the red
+    /// Saturated cyan at the gamut boundary, measured on a real HLG clip: the red
     /// component just above zero is where the old 65³ table was 26 levels
     /// off. Through the real pass on Y'CbCr codes, each reads the exact
     /// chain. Kill: a table or curve back in the pass.

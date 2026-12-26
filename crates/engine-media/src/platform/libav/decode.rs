@@ -1,9 +1,4 @@
-//! Video decode: `libavcodec` driving the platform's hardware decoder.
-//!
-//! Ruling 8. The shape is `doc/examples/hw_decode.c`'s, with our own seams:
-//! a hardware device context, a `get_format` that picks the hardware pixel
-//! format when it is offered, and a frame conversion that keeps a macOS
-//! picture on the GPU as the `CVPixelBuffer` it already is.
+//! VideoToolbox owns native Mac pictures. CPU requests use a software decoder.
 //!
 //! The three behaviours a caller depends on, all of them tested:
 //!
@@ -16,10 +11,10 @@
 use std::path::Path;
 
 use async_trait::async_trait;
-use ffmpeg_next::codec::packet::traits::{Mut as PacketMut, Ref as PacketRef};
+use ffmpeg_next::codec::packet::traits::Ref as PacketRef;
 use ffmpeg_next::ffi;
 
-use super::{check_av, hw::HwDevice, probe};
+use super::{check_av, probe};
 use crate::{
     ColorInfo, CpuFrame, CpuPixelFormat, DecodeOptions, DecodeSession, EncodeSession,
     EncoderSettings, FrameBuffer, MediaInfo, MediaTime, Result, TimeBase, VideoError, VideoFrame,
@@ -43,19 +38,39 @@ impl LibavVideoIo {
         Self::open_input(super::input::Input::stream(source)?, stream_index, options)
     }
 
-    fn open_input(
+    pub(super) fn open_input(
         input: super::input::Input,
         stream_index: u32,
         options: DecodeOptions,
     ) -> Result<Box<dyn DecodeSession>> {
         options.validate()?;
+        #[cfg(windows)]
+        if options.output == crate::DecodeOutput::GpuPlanes
+            || (options.output == crate::DecodeOutput::Native
+                && options.acceleration == crate::DecodeAcceleration::Automatic
+                && options.adapter.is_some()
+                && options.output_size.is_none())
+        {
+            let adapter = options.adapter.ok_or_else(|| {
+                VideoError::InvalidData("D3D11 decode requires an adapter LUID".into())
+            })?;
+            return super::d3d11::open(input, stream_index, adapter);
+        }
+        let hap = input.stream(stream_index as usize).is_some_and(|stream| {
+            // SAFETY: the container owns these parameters for the whole borrow.
+            let tag = unsafe { (*stream.parameters().as_ptr()).codec_tag };
+            crate::HapFormat::from_tag(tag.to_le_bytes()).is_some()
+        });
+        if hap || options.output == crate::DecodeOutput::Blocks {
+            return super::blocks::BlockDecoder::open(input, stream_index, options);
+        }
         #[cfg(target_os = "macos")]
         let mut input = input;
         #[cfg(target_os = "macos")]
         if options.acceleration == crate::DecodeAcceleration::Automatic
-            && !matches!(
+            && matches!(
                 options.output,
-                crate::DecodeOutput::CpuRgba32Float | crate::DecodeOutput::CpuPlanes
+                crate::DecodeOutput::Native | crate::DecodeOutput::GpuPlanes
             )
         {
             let info = probe::describe(&mut input)?;
@@ -63,10 +78,21 @@ impl LibavVideoIo {
             let stream = info.stream(stream_index).ok_or_else(|| {
                 VideoError::InvalidData(format!("no video stream {stream_index}"))
             })?;
-            if matches!(
-                stream.codec,
-                crate::Codec::H264 | crate::Codec::Hevc | crate::Codec::ProRes(_)
-            ) {
+            let name = match stream.codec {
+                crate::Codec::H264 => Some("h264"),
+                crate::Codec::Hevc => Some("hevc"),
+                crate::Codec::ProRes(_) => Some("prores"),
+                crate::Codec::Av1 => Some("av1"),
+                crate::Codec::Vp9 => Some("vp9"),
+                _ => None,
+            };
+            let alpha = input
+                .stream(stream_index as usize)
+                .is_some_and(|stream| super::policy::has_webm_alpha(&stream));
+            if name.is_some_and(|codec| !crate::platform::gpu_decoder_hidden(codec))
+                && !alpha
+                && !stream.field_order.is_interlaced()
+            {
                 let reopen = input.reopener();
                 let packets = super::PacketReader::from_input(input.reopen()?, info, stream_index)?;
                 match crate::platform::macos::VideoToolboxDecoder::from_packets(
@@ -75,6 +101,9 @@ impl LibavVideoIo {
                     options,
                 ) {
                     Ok(decoder) => return Ok(Box::new(decoder)),
+                    Err(error) if options.output == crate::DecodeOutput::GpuPlanes => {
+                        return Err(error);
+                    }
                     Err(VideoError::UnsupportedCodec(_) | VideoError::BackendUnavailable(_)) => {}
                     Err(VideoError::Platform {
                         operation: "VTDecompressionSessionCreate",
@@ -161,8 +190,7 @@ struct DecoderContext(*mut ffi::AVCodecContext);
 
 impl Drop for DecoderContext {
     fn drop(&mut self) {
-        // SAFETY: this type is the sole owner; freeing also releases the
-        // hardware device reference `HwDevice::attach` handed over.
+        // SAFETY: this type is the sole context owner.
         unsafe { ffi::avcodec_free_context(&mut self.0) };
     }
 }
@@ -170,13 +198,6 @@ impl Drop for DecoderContext {
 struct LibavDecoder {
     input: super::input::Input,
     codec: DecoderContext,
-    /// Held for the decoder's lifetime. The codec context takes its own
-    /// reference, but every frame that came off the device outlives the
-    /// decode call that produced it, so the device outlives the session.
-    /// Read only where a frame has to be brought down off it.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    device: Option<HwDevice>,
-    hardware: bool,
     stream_index: usize,
     time_base: TimeBase,
     color: ColorInfo,
@@ -185,9 +206,16 @@ struct LibavDecoder {
     /// lazily here rather than eagerly in `seek` keeps one definition of
     /// "the next picture" instead of two.
     seek_target: Option<MediaTime>,
+    /// Where the last seek sent the demuxer and how far the previous attempt
+    /// backed up, until the first picture after it is checked.
+    sought: Option<(i64, i64)>,
     /// `avcodec_send_packet(NULL)` has been issued; only receives remain.
     draining: bool,
     finished: bool,
+    /// The last picture's time and the step to the one after it, for a
+    /// picture the decoder returns without a time.
+    last_time: Option<(i64, i64)>,
+    deinterlacer: super::deinterlace::Deinterlacer,
     scaler: Option<ffmpeg_next::software::scaling::Context>,
     /// NV12 apart into planar 4:2:0 ahead of `scaler`; see `deinterleave`.
     deinterleaver: Option<ffmpeg_next::software::scaling::Context>,
@@ -198,7 +226,6 @@ impl std::fmt::Debug for LibavDecoder {
         formatter
             .debug_struct("LibavDecoder")
             .field("stream_index", &self.stream_index)
-            .field("hardware", &self.hardware)
             .field("output_size", &self.options.output_size)
             .finish_non_exhaustive()
     }
@@ -234,15 +261,8 @@ impl LibavDecoder {
         let color = probe::color_info(raw);
         options.validate_color(color, true)?;
 
-        // SAFETY: `codec_id` is this stream's; the finder returns a static
-        // descriptor or null.
-        let codec = unsafe { ffi::avcodec_find_decoder(raw.codec_id) };
-        if codec.is_null() {
-            return Err(VideoError::UnsupportedCodec(format!(
-                "no decoder for {:?}",
-                raw.codec_id
-            )));
-        }
+        // SAFETY: the selected decoder is a static libavcodec descriptor.
+        let codec = unsafe { super::policy::decoder(&stream, false)?.as_ptr() };
         // SAFETY: allocates an owned context or returns null.
         let context = unsafe { ffi::avcodec_alloc_context3(codec) };
         if context.is_null() {
@@ -256,68 +276,51 @@ impl LibavDecoder {
             ffi::avcodec_parameters_to_context(context.0, parameters.as_ptr())
         })?;
 
-        // A resize or CPU output alone must not disable hardware decoding.
-        // A macOS hardware frame reaches the CPU only as BGRA8, past any HDR
-        // conversion, so CPU pixels from an HDR source decode in software.
-        let hdr_on_cpu = cfg!(target_os = "macos")
-            && matches!(
-                options.output,
-                crate::DecodeOutput::CpuBgra8 | crate::DecodeOutput::CpuSceneLinear
-            )
-            && crate::hdr::is_hdr(color.transfer);
-        // Planes come from software frames: a hardware download would be
-        // eight-bit NV12 (Windows) or a format the planes do not read.
-        let device = (options.acceleration == crate::DecodeAcceleration::Automatic
-            && !matches!(
-                options.output,
-                crate::DecodeOutput::CpuRgba32Float | crate::DecodeOutput::CpuPlanes
-            )
-            && !hdr_on_cpu)
-            .then(|| HwDevice::open(codec))
-            .flatten();
-        if let Some(device) = &device {
-            // SAFETY: the context is allocated and not yet opened.
-            unsafe { device.attach(context.0)? };
-        }
-        let hardware = device.is_some();
-        // A hardware decoder is one engine, and extra threads around it only
-        // add latency. Software decode takes 0, which is libavcodec's "choose
-        // for me" and means one thread per core.
-        // SAFETY: the context is ours and unopened.
+        // SAFETY: libav chooses the software thread count before open.
         unsafe {
-            (*context.0).thread_count = if hardware { 1 } else { 0 };
+            (*context.0).thread_count = 0;
+            if options.output == crate::DecodeOutput::CpuPlanes {
+                // libav rounds a left crop down for alignment. Preserve the
+                // exact visible rectangle while packing the source planes.
+                (*context.0).apply_cropping = 0;
+            }
         }
         // SAFETY: the context and codec match and the context is unopened.
         check_av("avcodec_open2", unsafe {
             ffi::avcodec_open2(context.0, codec, std::ptr::null_mut())
         })?;
 
-        if !hardware {
-            log::debug!(
-                target: "ferment_engine_media::libav",
-                "decoding stream {stream_index} in software",
-            );
-        }
-
         Ok(Self {
             input,
             codec: context,
-            device,
-            hardware,
             stream_index: stream_index as usize,
             time_base,
             color,
             options,
             seek_target: None,
+            sought: None,
             draining: false,
             finished: false,
+            last_time: None,
+            deinterlacer: Default::default(),
             scaler: None,
             deinterleaver: None,
         })
     }
 
-    /// Pull one decoded picture, feeding packets until libavcodec produces one.
     fn next_frame(&mut self) -> Result<Option<ffmpeg_next::frame::Video>> {
+        loop {
+            let frame = self.next_decoded()?;
+            let end = frame.is_none();
+            let output = self.deinterlacer.push(frame, self.time_base)?;
+            if output.is_some() || end {
+                return Ok(output);
+            }
+        }
+    }
+
+    /// Pull one decoded picture, feeding packets until libavcodec produces one.
+    fn next_decoded(&mut self) -> Result<Option<ffmpeg_next::frame::Video>> {
         loop {
             let mut frame = ffmpeg_next::frame::Video::empty();
             // SAFETY: both pointers are live; the frame is unreferenced.
@@ -336,8 +339,16 @@ impl LibavDecoder {
                 self.finished = true;
                 return Ok(None);
             }
-            check_av("avcodec_receive_frame", status)?;
+            self.check_decode("avcodec_receive_frame", status)?;
         }
+    }
+
+    fn check_decode(&self, call: &'static str, status: i32) -> Result<()> {
+        check_av(call, status).map(|_| ()).map_err(|error| {
+            // SAFETY: this session owns the open context.
+            let name = probe::codec_name(unsafe { (*self.codec.0).codec_id });
+            VideoError::Demux(format!("{name}: {error}"))
+        })
     }
 
     /// Send the next packet for our stream, or start the drain at end of file.
@@ -347,51 +358,129 @@ impl LibavDecoder {
             self.finished = true;
             return Ok(());
         }
-        loop {
-            // av_read_frame hands us an owned packet, including streams we
-            // skip. Drop it before the next read instead of overwriting refs.
-            let mut packet = ffmpeg_next::codec::packet::Packet::empty();
-            // SAFETY: both pointers are live for the call.
-            let status =
-                unsafe { ffi::av_read_frame(self.input.as_mut_ptr(), packet.as_mut_ptr()) };
-            self.input.check()?;
-            if status == ffi::AVERROR_EOF {
-                // The tail of a GOP is still inside the decoder. Flushing is
-                // what gets it out; without this the last frames of every
-                // file are silently missing.
-                self.draining = true;
-                // SAFETY: a null packet is the documented flush request.
-                check_av("avcodec_send_packet(flush)", unsafe {
-                    ffi::avcodec_send_packet(self.codec.0, std::ptr::null())
-                })?;
-                return Ok(());
-            }
-            check_av("av_read_frame", status)?;
-            if packet.stream() == self.stream_index {
-                // SAFETY: both pointers are live. The decoder retains any
-                // needed buffer reference; the Packet stays caller-owned.
-                check_av("avcodec_send_packet", unsafe {
-                    ffi::avcodec_send_packet(self.codec.0, packet.as_ptr())
-                })?;
-                return Ok(());
-            }
+        if let Some(packet) = self.input.read_packet(self.stream_index)? {
+            // SAFETY: the codec retains its own reference to the packet data.
+            self.check_decode("avcodec_send_packet", unsafe {
+                ffi::avcodec_send_packet(self.codec.0, packet.as_ptr())
+            })?;
+        } else {
+            self.draining = true;
+            // SAFETY: a null packet flushes the tail of the last GOP.
+            self.check_decode("avcodec_send_packet(flush)", unsafe {
+                ffi::avcodec_send_packet(self.codec.0, std::ptr::null())
+            })?;
         }
+        Ok(())
+    }
+
+    /// A decoded picture's presentation time in its stream's ticks.
+    ///
+    /// AVI stores only decode times, and FFmpeg does not turn them into
+    /// presentation times for H.264, HEVC or MPEG-4 with B-frames: `pts` is
+    /// empty there, and the decoder's own estimate from its reorder depth is
+    /// the time the picture can be presented by. The pictures a decoder
+    /// returns after the last packet have no packet time left to borrow and
+    /// continue in step.
+    fn stamp(&mut self, frame: &ffmpeg_next::frame::Video) -> i64 {
+        let known = frame.timestamp().or(frame.pts());
+        let time = known
+            .or(self.last_time.map(|(time, step)| time + step))
+            .unwrap_or(0);
+        // SAFETY: `duration` is a plain field of a live frame.
+        let duration = unsafe { (*frame.as_ptr()).duration };
+        let step = match self.last_time {
+            Some((last, _)) if time > last => time - last,
+            Some((_, step)) => step,
+            None => duration.max(1),
+        };
+        self.last_time = Some((time, step));
+        time
+    }
+
+    /// Send the demuxer to the sync point for `at`, in stream ticks, and
+    /// start decoding afresh from it.
+    fn restart(&mut self, at: i64) -> Result<()> {
+        self.input
+            .seek_video(self.stream_index, MediaTime::new(at, self.time_base))?;
+        // SAFETY: the context is live and open.
+        unsafe { ffi::avcodec_flush_buffers(self.codec.0) };
+        self.deinterlacer = Default::default();
+        self.last_time = None;
+        self.draining = false;
+        self.finished = false;
+        self.input.check()
+    }
+
+    /// Where decoding started and where to restart it when the first picture
+    /// after a seek, at `pts`, is later than `target`.
+    ///
+    /// A container that indexes by decode time, such as AVI, gives the sync
+    /// point whose packet is at or before the target. Pictures shown before
+    /// that key picture can follow it in the file: they need the previous
+    /// group, and the decoder drops them. Back up until decoding starts at or
+    /// before the target, or at the start of the stream.
+    fn earlier_start(&mut self, pts: i64, target: i64) -> Option<(i64, i64)> {
+        let (from, backoff) = self.sought.take()?;
+        let start = self.input.start_time(self.stream_index);
+        if pts <= target || from <= start {
+            return None;
+        }
+        let backoff = (pts - target).max(backoff.saturating_mul(2));
+        let at = from.saturating_sub(backoff).max(start);
+        self.sought = Some((at, backoff));
+        Some((from, at))
     }
 
     /// One decoded `AVFrame` as a [`VideoFrame`], honouring `output_size`.
-    fn convert(&mut self, frame: &ffmpeg_next::frame::Video) -> Result<VideoFrame> {
-        let pts = MediaTime::new(frame.pts().unwrap_or(0), self.time_base);
+    fn convert(&mut self, frame: &ffmpeg_next::frame::Video, pts: i64) -> Result<VideoFrame> {
+        let pts = MediaTime::new(pts, self.time_base);
         // SAFETY: `duration` is a plain field of a live frame.
         let duration = unsafe { (*frame.as_ptr()).duration };
         let duration = (duration > 0).then(|| MediaTime::new(duration, self.time_base));
-
-        #[cfg(target_os = "macos")]
-        if frame.format() == ffmpeg_next::format::Pixel::VIDEOTOOLBOX {
-            return self.convert_videotoolbox(frame, pts, duration);
-        }
+        // DXV high quality contains Cg and Co in the chroma planes. Hand
+        // the rest of the pipeline RGB to avoid treating them as Cb and Cr.
+        let rgb;
+        // SAFETY: a live frame. libav copies this code from the bitstream, so
+        // read an integer: the bindings' enum does not name every value.
+        let matrix = unsafe {
+            std::ptr::addr_of!((*frame.as_ptr()).colorspace)
+                .cast::<i32>()
+                .read()
+        };
+        let frame = if matrix == ffi::AVColorSpace::AVCOL_SPC_YCGCO as i32
+            // SAFETY: this decoder owns its live context.
+            && unsafe { (*self.codec.0).codec_id } == ffi::AVCodecID::AV_CODEC_ID_DXV
+        {
+            rgb = super::dxv_rgb::convert(frame)?;
+            &rgb
+        } else {
+            frame
+        };
 
         if self.options.output == crate::DecodeOutput::CpuPlanes {
-            let planes = crate::YcbcrFrame::pack(&picture(frame)?)?;
+            let mut codes = picture(frame)?;
+            // SAFETY: cropping values belong to this live, uncropped frame.
+            let raw = unsafe { &*frame.as_ptr() };
+            let extent = |n: u32, a: usize, b: usize| {
+                (n as usize)
+                    .checked_sub(a)
+                    .and_then(|n| n.checked_sub(b))
+                    .filter(|&n| n > 0)
+                    .map(|n| n as u32)
+                    .ok_or_else(|| VideoError::InvalidData("Invalid visible rectangle".into()))
+            };
+            codes.width = extent(codes.width, raw.crop_left, raw.crop_right)?;
+            codes.height = extent(codes.height, raw.crop_top, raw.crop_bottom)?;
+            for plane in &mut codes.planes {
+                let x = raw.crop_left >> plane.subsampling.0;
+                let y = raw.crop_top >> plane.subsampling.1;
+                let start = y * plane.stride + x * plane.step;
+                plane.data = plane
+                    .data
+                    .get(start..)
+                    .ok_or_else(|| VideoError::InvalidData("Invalid plane crop".into()))?;
+            }
+            let planes = crate::YcbcrFrame::pack(&codes)?;
             let mut color = self.color;
             color.bits_per_channel = Some(planes.depth as u8);
             return Ok(VideoFrame {
@@ -438,6 +527,11 @@ impl LibavDecoder {
         #[cfg(not(target_os = "macos"))]
         if self.options.output == crate::DecodeOutput::Native
             && (hdr || self.color.bits_per_channel.is_some_and(|bits| bits > 8))
+            && !frame.format().descriptor().is_some_and(|d| {
+                // SAFETY: FFmpeg pixel descriptors are static.
+                let flags = unsafe { (*d.as_ptr()).flags };
+                flags & (ffi::AV_PIX_FMT_FLAG_ALPHA | ffi::AV_PIX_FMT_FLAG_RGB) as u64 != 0
+            })
         {
             let yuv = self.scale_to_yuv420(frame, width, height)?;
             let mut color = self.color;
@@ -536,72 +630,6 @@ impl LibavDecoder {
             .run(frame, &mut scaled)
             .map_err(|error| VideoError::Demux(format!("sws_scale HDR samples: {error}")))?;
         convert(&picture(&scaled)?)
-    }
-
-    /// A VideoToolbox frame's `data[3]` IS the `CVPixelBuffer`. Retaining it
-    /// and dropping the `AVFrame` is the whole conversion — no copy, and the
-    /// buffer goes straight into wgpu through the existing IOSurface path.
-    #[cfg(target_os = "macos")]
-    fn convert_videotoolbox(
-        &self,
-        frame: &ffmpeg_next::frame::Video,
-        pts: MediaTime,
-        duration: Option<MediaTime>,
-    ) -> Result<VideoFrame> {
-        use std::ptr::NonNull;
-
-        use objc2_core_foundation::CFRetained;
-        use objc2_core_video::CVPixelBuffer;
-
-        // SAFETY: for AV_PIX_FMT_VIDEOTOOLBOX, libavcodec documents data[3] as
-        // the CVPixelBufferRef.
-        let raw = unsafe { (*frame.as_ptr()).data[3] }.cast::<CVPixelBuffer>();
-        let buffer = NonNull::new(raw).ok_or_else(|| {
-            VideoError::InvalidData("VideoToolbox frame carries no pixel buffer".into())
-        })?;
-        // SAFETY: the buffer is owned by the AVFrame, which is released when
-        // this function returns — so take a reference of our own first.
-        let retained = unsafe { CFRetained::retain(buffer) };
-
-        let (width, height) = (frame.width(), frame.height());
-        let Some((target_width, target_height)) = self.options.output_size else {
-            let buffer = crate::MacPixelBuffer::new(retained);
-            return Ok(VideoFrame {
-                width,
-                height,
-                pts,
-                duration,
-                color: self.color,
-                buffer: if self.options.output == crate::DecodeOutput::CpuBgra8 {
-                    FrameBuffer::Cpu(buffer.copy_bgra8()?)
-                } else {
-                    FrameBuffer::MacOS(buffer)
-                },
-            });
-        };
-
-        // `output_size` promises that exact size in 32BGRA, and the
-        // pixel-transfer session does both in one hardware pass — so a
-        // consumer that wants a small picture never pays for a big one.
-        let scaled = crate::platform::macos::transfer_scaled(
-            &retained,
-            target_width,
-            target_height,
-            objc2_core_video::kCVPixelFormatType_32BGRA,
-        )?;
-        let buffer = crate::MacPixelBuffer::new(scaled);
-        Ok(VideoFrame {
-            width: target_width,
-            height: target_height,
-            pts,
-            duration,
-            color: self.color,
-            buffer: if self.options.output == crate::DecodeOutput::CpuBgra8 {
-                FrameBuffer::Cpu(buffer.copy_bgra8()?)
-            } else {
-                FrameBuffer::MacOS(buffer)
-            },
-        })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -722,7 +750,7 @@ impl LibavDecoder {
     /// `swscale` to tightly-packed BGRA at `width`×`height`.
     ///
     /// This is every non-macOS path: a software-decoded frame anywhere, and a
-    /// Windows hardware frame after `av_hwframe_transfer_data` has brought it
+    /// semi-planar frame before converting it
     /// down to NV12 (ruling 13 — the D3D11 texture does not reach wgpu in v1).
     fn scale_to_bgra(
         &mut self,
@@ -740,6 +768,16 @@ impl LibavDecoder {
             frame
         };
         let source = frame.format();
+        // The eight-bit swscale path rounds the intermediate 12-bit alpha
+        // and chroma too early. Round once after high-precision conversion.
+        let notchlc = source == ffmpeg_next::format::Pixel::YUVA444P12LE
+            // SAFETY: the session owns the live context.
+            && unsafe { (*self.codec.0).codec_id } == ffi::AVCodecID::AV_CODEC_ID_NOTCHLC;
+        let destination = if notchlc {
+            ffmpeg_next::format::Pixel::BGRA64LE
+        } else {
+            ffmpeg_next::format::Pixel::BGRA
+        };
         let scaler = match self.scaler.as_mut() {
             // `cached` keeps the context when the shape is unchanged and
             // rebuilds it when it is not, which is what a stream that changes
@@ -749,7 +787,7 @@ impl LibavDecoder {
                     source,
                     frame.width(),
                     frame.height(),
-                    ffmpeg_next::format::Pixel::BGRA,
+                    destination,
                     width,
                     height,
                     Flags::BILINEAR,
@@ -761,7 +799,7 @@ impl LibavDecoder {
                     source,
                     frame.width(),
                     frame.height(),
-                    ffmpeg_next::format::Pixel::BGRA,
+                    destination,
                     width,
                     height,
                     Flags::BILINEAR,
@@ -783,6 +821,19 @@ impl LibavDecoder {
             return Err(VideoError::InvalidData(
                 "swscale produced a short BGRA buffer".into(),
             ));
+        }
+        if notchlc {
+            let pitch = width as usize * 4;
+            if stride < pitch * 2 {
+                return Err(VideoError::InvalidData("notchlc: short BGRA64 line".into()));
+            }
+            let mut pixels = Vec::with_capacity(pitch * rows);
+            for row in data[..stride * rows].chunks_exact(stride) {
+                pixels.extend(row[..pitch * 2].as_chunks::<2>().0.iter().map(|word| {
+                    ((u32::from(u16::from_le_bytes([word[0], word[1]])) + 128) / 257) as u8
+                }));
+            }
+            return CpuFrame::new(width, height, pitch, CpuPixelFormat::Bgra8, pixels);
         }
         CpuFrame::new(
             width,
@@ -904,6 +955,7 @@ pub(super) fn picture(frame: &ffmpeg_next::frame::Video) -> Result<crate::hdr::P
         | ffi::AV_PIX_FMT_FLAG_RGB
         | ffi::AV_PIX_FMT_FLAG_FLOAT
         | ffi::AV_PIX_FMT_FLAG_BAYER
+        | ffi::AV_PIX_FMT_FLAG_ALPHA
         | ffi::AV_PIX_FMT_FLAG_XYZ;
     let components = &descriptor.comp[..3];
     let depth = components[0].depth;
@@ -954,29 +1006,27 @@ impl DecodeSession for LibavDecoder {
     async fn seek_sync(&mut self, target: MediaTime) -> Result<()> {
         self.seek(target).await?;
         self.seek_target = None;
+        self.sought = None;
         Ok(())
     }
     async fn seek(&mut self, target: MediaTime) -> Result<()> {
-        self.input.check()?;
-        let target = target.rescale(self.time_base);
-        // BACKWARD lands on the sync sample at or before the target, which is
-        // the only place a decoder can start. `decode_next` throws away what
-        // that produces until the target is reached.
-        // SAFETY: the context is live and the stream index is one of its own.
-        check_av("av_seek_frame", unsafe {
-            ffi::av_seek_frame(
-                self.input.as_mut_ptr(),
-                self.stream_index as i32,
-                target.value,
-                ffi::AVSEEK_FLAG_BACKWARD,
-            )
-        })?;
-        // SAFETY: the context is live and open.
-        unsafe { ffi::avcodec_flush_buffers(self.codec.0) };
+        let demux_time = target.rescale(self.time_base);
+        let target = target.first_tick_at_or_after(self.time_base);
+        if matches!(
+            self.input.format().name(),
+            "apng" | "gif" | "webp_anim" | "webp_pipe"
+        ) {
+            // Animation decoders keep a compositing canvas across flushes.
+            // Begin with both a new demuxer and a blank decoder canvas.
+            let reopen = self.input.reopener();
+            *self = Self::from_input(reopen()?, self.stream_index as u32, self.options)?;
+            self.seek_target = Some(target);
+            return Ok(());
+        }
+        self.restart(demux_time.value)?;
         self.seek_target = Some(target);
-        self.draining = false;
-        self.finished = false;
-        self.input.check()
+        self.sought = Some((demux_time.value, 0));
+        Ok(())
     }
 
     async fn decode_next(&mut self) -> Result<Option<VideoFrame>> {
@@ -985,47 +1035,33 @@ impl DecodeSession for LibavDecoder {
             let Some(frame) = self.next_frame()? else {
                 return Ok(None);
             };
-            #[cfg(not(target_os = "macos"))]
-            let frame = self.download_if_hardware(frame)?;
+            let pts = self.stamp(&frame);
+            if let Some(target) = self.seek_target
+                && let Some((from, at)) = self.earlier_start(pts, target.value)
+            {
+                if self.restart(at).is_err() {
+                    // Nothing earlier can be reached. The first sync point
+                    // gave a picture: return to it and take what it gives.
+                    self.sought = None;
+                    self.restart(from)?;
+                }
+                continue;
+            }
+            // SAFETY: edit lists may supply preroll frames for references only.
+            if unsafe { (*frame.as_ptr()).flags } & ffi::AV_FRAME_FLAG_DISCARD != 0 {
+                continue;
+            }
 
             if let Some(target) = self.seek_target {
-                let pts = frame.pts().unwrap_or(0);
                 if pts < target.value {
                     continue;
                 }
                 self.seek_target = None;
             }
-            let converted = self.convert(&frame)?;
+            let converted = self.convert(&frame, pts)?;
             self.input.check()?;
             return Ok(Some(converted));
         }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-impl LibavDecoder {
-    /// Windows hardware frames arrive as a D3D11 texture; wgpu has no import
-    /// path for one yet, so they come down to NV12 here and go on as CPU
-    /// frames. Ruling 13 names the zero-copy version as a follow-up.
-    fn download_if_hardware(
-        &self,
-        frame: ffmpeg_next::frame::Video,
-    ) -> Result<ffmpeg_next::frame::Video> {
-        // Any format that is still on the device — D3D11 or CUDA — has to come
-        // down before it can become a `CpuFrame`.
-        let on_device = self
-            .device
-            .as_ref()
-            .is_some_and(|device| frame.format() == device.frame_format().into());
-        if !on_device {
-            return Ok(frame);
-        }
-        // SAFETY: `frame` is a live decoded frame; `transfer_to_cpu` only
-        // reads from it and returns a new owned frame.
-        let downloaded =
-            unsafe { super::hw::transfer_to_cpu(frame.as_ptr() as *mut ffi::AVFrame) }?;
-        // SAFETY: `transfer_to_cpu` returns an owned frame; `wrap` adopts it.
-        Ok(unsafe { ffmpeg_next::frame::Video::wrap(downloaded) })
     }
 }
 

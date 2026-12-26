@@ -11,33 +11,44 @@
 # `scripts/models-publish` — this script's job is to refuse to print a command
 # for an artifact that does not verify.
 #
-# The upload set for a version is three kinds of object:
+# The upload set for a version includes:
 #
 #   ffmpeg-<version>-<build>-<target>-lgpl-shared.tar.zst          the libraries
 #   ffmpeg-<version>-<build>-<target>-lgpl-shared.tar.zst.sha256   what provisioning checks
-#   ffmpeg-<version>.tar.xz                                        the LGPL source offer
+#   ffmpeg-<version>.tar.xz, lame-*.tar.gz, fribidi-*.tar.xz      the LGPL source offer
+#   ffmpeg-<version>-<build>-0001-dxv-texture.patch                local FFmpeg changes
+#   ffmpeg-<version>-<build>-0002-notchlc-alpha.patch
 #
 # <build> is `scripts/provision-ffmpeg`'s BUILD: the same release compiled
 # with a different whitelist is a different, differently named object, because
-# nothing under the version prefix is ever rewritten. The source offer has no
-# build number — every build of a version is compiled from the same source.
+# nothing under the version prefix is ever rewritten. The patches belong to a
+# build and carry its number too. The upstream archives never change and have
+# none.
 #
-# That last one is not a convenience. LGPL-2.1 §6 requires the complete
-# corresponding source of the libraries we ship, and
-# apps/desktop/src-tauri/THIRD_PARTY_NOTICES.md points at this exact URL — so
-# an upload that skips it publishes a licence violation.
+# The source archives and the patches are not a convenience. LGPL-2.1 §6
+# requires the complete corresponding source of the libraries we ship, and
+# THIRD_PARTY_NOTICES.md points at this exact URL — so an upload that skips
+# them publishes a licence violation.
 
 set -euo pipefail
 
-VERSION="${FFMPEG_VERSION:-8.1.2}"
+VERSION="${FFMPEG_VERSION:-9.1}"
 # Keep in step with scripts/provision-ffmpeg's BUILD default.
-BUILD="${FFMPEG_BUILD:-2}"
+BUILD="${FFMPEG_BUILD:-6}"
 ARTIFACT="$VERSION-$BUILD"
 TARGETS=(aarch64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu)
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 STAGING="$ROOT/dist/ffmpeg-publish/$VERSION"
-SOURCE_CACHE="$ROOT/tmp/ffmpeg-src"
+SOURCE_CACHE="tmp/ffmpeg-src"
+SOURCES=("ffmpeg-$VERSION.tar.xz")
+DIGESTS=("$(sed -n 's/^FFMPEG_SOURCE_SHA256="\(.*\)"/\1/p' "$ROOT/scripts/provision-ffmpeg")")
+while read -r name _ _ digest archive; do
+    case "$name" in
+        lame|fribidi) SOURCES+=("$archive"); DIGESTS+=("$digest") ;;
+    esac
+done < "$ROOT/scripts/ffmpeg-sources.txt"
+((${#SOURCES[@]} == 3)) || { echo "Incomplete source manifest" >&2; exit 1; }
 
 CDN_BASE="https://public.lockvoid.com/ferment/studio/vendor/ffmpeg/$VERSION"
 S3_BASE="s3://BUCKET/ferment/studio/vendor/ffmpeg/$VERSION"
@@ -51,6 +62,23 @@ sha256_of() {
 }
 
 human() { du -h "$1" | cut -f1; }
+
+# Build-specific changes ship alongside the original LGPL source archives.
+for change in 0001-dxv-texture.patch 0002-notchlc-alpha.patch; do
+    [[ -s "$ROOT/scripts/ffmpeg-patches/$change" ]] || {
+        echo "Missing $change" >&2
+        exit 1
+    }
+    SOURCES+=("ffmpeg-$ARTIFACT-$change")
+    DIGESTS+=("$(sha256_of "$ROOT/scripts/ffmpeg-patches/$change")")
+done
+
+source_path() {
+    case "$1" in
+        *.patch) echo "scripts/ffmpeg-patches/${1#"ffmpeg-$ARTIFACT-"}" ;;
+        *) echo "$SOURCE_CACHE/$1" ;;
+    esac
+}
 
 # --------------------------------------------------------------------------
 # Staging: what `just provision-ffmpeg-build` left behind, checked.
@@ -99,15 +127,16 @@ stage() {
         ok+=("$name")
     done
 
-    local source="$SOURCE_CACHE/ffmpeg-$VERSION.tar.xz"
-    if [[ -f "$source" ]]; then
-        printf '%-52s  %-9s  %s\n' "ffmpeg-$VERSION.tar.xz" ok \
-            "$(human "$source"), $(sha256_of "$source")"
-    else
-        printf '%-52s  %-9s  %s\n' "ffmpeg-$VERSION.tar.xz" missing \
-            "the LGPL source offer — run: just provision-ffmpeg-build"
-        failures+=("ffmpeg-$VERSION.tar.xz")
-    fi
+    local i source
+    for i in "${!SOURCES[@]}"; do
+        source="$ROOT/$(source_path "${SOURCES[i]}")"
+        if [[ ! -f "$source" ]] || [[ "$(sha256_of "$source")" != "${DIGESTS[i]}" ]]; then
+            printf '%-52s  %-9s  %s\n' "${SOURCES[i]}" failed "missing or incorrect source file"
+            failures+=("${SOURCES[i]}")
+        else
+            printf '%-52s  %-9s  %s\n' "${SOURCES[i]}" ok "$(human "$source"), ${DIGESTS[i]}"
+        fi
+    done
 
     if ((${#failures[@]})); then
         printf '\n%d objects failed; nothing to upload yet.\n' "${#failures[@]}"
@@ -127,9 +156,11 @@ stage() {
 Upload — the payload is immutable, so order does not matter here; every object
 is named by its version prefix and build number and never rewritten:
 
-  aws s3 cp $(realpath --relative-to="$ROOT" "$SOURCE_CACHE/ffmpeg-$VERSION.tar.xz" 2>/dev/null || echo "tmp/ffmpeg-src/ffmpeg-$VERSION.tar.xz") \\
-    $S3_BASE/ffmpeg-$VERSION.tar.xz \\
-    --cache-control "public, max-age=31536000, immutable"
+EOF
+    for source in "${SOURCES[@]}"; do
+        echo "  aws s3 cp $(source_path "$source") $S3_BASE/$source --cache-control \"public, max-age=31536000, immutable\""
+    done
+    cat <<EOF
 
   aws s3 sync dist/ffmpeg-publish/$VERSION/ $S3_BASE/ \\
     --cache-control "public, max-age=31536000, immutable"
@@ -145,7 +176,7 @@ EOF
 
 check() {
     local base="${1:-$CDN_BASE}"
-    local ok=0 failures=()
+    local verified=0 failures=()
 
     for target in "${TARGETS[@]}"; do
         local name="ffmpeg-$ARTIFACT-$target-lgpl-shared.tar.zst"
@@ -174,22 +205,26 @@ check() {
             continue
         fi
         echo "OK        $name"
-        ok=$((ok + 1))
+        verified=$((verified + 1))
     done
 
-    # The source offer. Its absence is a licence problem, not a convenience one.
-    if curl -fsSLI --max-time 60 "$base/ffmpeg-$VERSION.tar.xz" >/dev/null 2>&1; then
-        echo "OK        ffmpeg-$VERSION.tar.xz  (the LGPL source offer)"
-        ok=$((ok + 1))
-    else
-        failures+=("ffmpeg-$VERSION.tar.xz: the LGPL source offer is not served")
-    fi
+    local i source
+    for i in "${!SOURCES[@]}"; do
+        source="${SOURCES[i]}"
+        if got="$(curl -fsSL --max-time 900 "$base/$source" | shasum -a 256 | cut -d' ' -f1)" &&
+            [[ "$got" == "${DIGESTS[i]}" ]]; then
+            echo "OK        $source  (the LGPL source offer)"
+            verified=$((verified + 1))
+        else
+            failures+=("$source: missing or incorrect source file")
+        fi
+    done
 
     if ((${#failures[@]})); then
         printf '\n%d failed:\n' "${#failures[@]}"
         printf '  %s\n' "${failures[@]}"
     fi
-    printf '\n%d verified, %d failed\n' "$ok" "${#failures[@]}"
+    printf '\n%d verified, %d failed\n' "$verified" "${#failures[@]}"
     ((${#failures[@]} == 0))
 }
 
@@ -205,7 +240,7 @@ main() {
             base="$1"
             ;;
         -h | --help)
-            sed -n '2,25p' "${BASH_SOURCE[0]}"
+            sed -n '2,27p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)

@@ -1,0 +1,196 @@
+# Separate test media. Paths are relative to FERMENT_VIDEO_SAMPLES.
+# `source` is the download. `member` names the file inside a zip archive.
+# `sha256` is the digest of the file the tests read. Where `trim` is present,
+# that file was cut from the download or member by the ffmpeg arguments given
+# (FFmpeg 9.0.1, stream copy), and `sha256` is not the digest of the original.
+
+[[sample]]
+name = "dxv/dxv-alpha-1920x1080.mov"
+source = "https://fate-suite.ffmpeg.org/dxv/dxv3-nqwa.mov"
+sha256 = "47b770ab642eb32c743b8b700943870fae8a5d013fd94f869bc3f600db08b8b5"
+expected = "dxv DXT5 1920x1080 1"
+
+[[sample]]
+name = "dxv/dxv-hq-256x256.mov"
+source = "https://fate-suite.ffmpeg.org/dxv/dxv3-hqna.mov"
+sha256 = "0a9855ce13a58d3861a5626532ba52099b05d4329f8b468c6774c00fd709bc4c"
+expected = "dxv YCG6 256x256 1"
+
+[[sample]]
+name = "dxv/dxv-hq-alpha-256x256.mov"
+source = "https://fate-suite.ffmpeg.org/dxv/dxv3-hqwa.mov"
+sha256 = "30f2f60095b2ff62702a01d574fc2270a0dd428bf7c08a3456aa30cadb28b243"
+expected = "dxv YG10 256x256 1"
+
+[[sample]]
+name = "notchlc/notchlc-1920x1080-with-sound.mov"
+source = "https://samples.ffmpeg.org/V-codecs/NotchLC/big_buck_bunny%20NotchLC%20Optimal%20Encoding%201920.mov"
+trim = "first 24 video packets with sound: -i INPUT -t 1 -map 0 -c copy"
+sha256 = "39a4689c5d44efea8cbf9d27dd9406b80b04b606513dbca19ff8bc44694e9e22"
+expected = "notchlc pcm 1920x1080 24"
+
+[[sample]]
+name = "notchlc/notchlc-1920x734.mov"
+source = "https://samples.ffmpeg.org/V-codecs/NotchLC/GT_CD_NotchLC%20Optimal%20Encoding%201920x734%20NO%20AUDIO.mov"
+trim = "first 12 video packets: -i INPUT -t 0.24 -map 0 -c copy"
+sha256 = "10fff7cb24fd0e95942e29ead186d93beb000817eb8173cb2372d982b7813a8d"
+expected = "notchlc rgba 1920x734 12"
+
+[[sample]]
+name = "notchlc/notchlc-500x300-alpha-ramp.mov"
+source = "https://fate-suite.ffmpeg.org/notchlc/alpha-ramp-500x300.mov"
+sha256 = "a88ce334ae557a492864702d7af3b61a09064c2afb08f931669d02883ff571ec"
+expected = "notchlc alpha 500x300 1"
+
+[[sample]]
+name = "notchlc/notchlc-512x512-alpha-blocks.mov"
+source = "https://fate-suite.ffmpeg.org/notchlc/alpha-blocks.mov"
+sha256 = "f2e59425394c8b89e82cb0b9822c60a9f4aa0bcef249a7906a526058463d962e"
+expected = "notchlc alpha 512x512 1"
+
+[[sample]]
+name = "notchlc/notchlc-512x512-alpha-macroblocks.mov"
+source = "https://fate-suite.ffmpeg.org/notchlc/alpha-macroblocks.mov"
+sha256 = "dfeb4c5d6d80479c06e7521824a06645ac38c22e88512047ca24dbaff97e1ded"
+expected = "notchlc alpha 512x512 1"
+
+[[sample]]
+name = "notchlc/notchlc-512x512-alpha-ramp.mov"
+source = "https://fate-suite.ffmpeg.org/notchlc/alpha-ramp.mov"
+sha256 = "9901b098aad823d2502a2e5b0b25f89143e4c4d4aebbf4b743bc8ec5e59fb85e"
+expected = "notchlc alpha 512x512 1"
+
+[[sample]]
+name = "notchlc/notchlc-512x512-chroma-alpha.mov"
+source = "https://fate-suite.ffmpeg.org/notchlc/chroma-alpha.mov"
+sha256 = "eeedf7960ab75f121c1eefce89ab5c76334e3a1050571adaa1c6e9dd206350ca"
+expected = "notchlc alpha 512x512 1"
+
+[[sample]]
+name = "notchlc/notchlc-64x64-no-alpha.mov"
+source = "https://fate-suite.ffmpeg.org/notchlc/rgb-stale-alpha-fields.mov"
+sha256 = "6c95eb779e42ae6f71c6dac4a68f9afe934a05599b9257bcb5f2debf05b78b79"
+expected = "error notchlc"
+
+[[sample]]
+name = "notchlc/notchlc-64x64-uncompressed.mov"
+source = "https://fate-suite.ffmpeg.org/notchlc/rgb-format2.mov"
+sha256 = "44d0ae7b8912075a27aa50179ae4dd73b6eea8ab29697ac6bdbd3f27aefd9616"
+expected = "notchlc rgba 64x64 2"
+
+[[sample]]
+name = "notchlc/notchlc-alpha.mov"
+source = "local:TouchDesigner-2025.33230/bars-alpha-bt709.mov"
+sha256 = "3e2b354edda87d5e0e277d4d84968d038dc5240a4438291464aae43d63d65e43"
+expected = "notchlc bars-alpha 1280x720 90"
+
+[[sample]]
+name = "notchlc/notchlc.mov"
+source = "local:TouchDesigner-2025.33230/bars-alpha-bt709.mov"
+sha256 = "8d1714f3c4d0dda552d4dd35a8f2e6701bfefa2448a19c0154226d4f960e421f"
+expected = "notchlc bars 1280x720 90"
+# Hap samples with restricted or unspecified redistribution terms.
+
+[[sample]]
+name = "hap/hap-alpha-only-127x71-1-chunk.mov"
+source = "https://fate-suite.ffmpeg.org/hap/HapAlphaOnly_snappy1chunk_127x71.mov"
+sha256 = "160da40cffa803eb026c3e96e7ee8ea0e6858031e4909172df54e515999a9df4"
+expected = "HapA Bc4 127x71 1"
+
+[[sample]]
+name = "hap/hap-alpha-only-128x72-no-snappy.mov"
+source = "https://fate-suite.ffmpeg.org/hap/HapAlphaOnly_NoSnappy_128x72.mov"
+sha256 = "01c3dc512bba6af8141cb6a15f476768c822d54ac2b2da6cea48e609b85911b5"
+expected = "HapA Bc4 128x72 1"
+
+[[sample]]
+name = "hap/hap-hdr-signed.mov"
+source = "TouchDesigner 2025.32820 from bars-alpha-bt709.mov"
+sha256 = "5eea81517cc36588789e357310c9f448ebe37b59f2edd18eb67bc32a09079f16"
+expected = "HapH Bc6hSigned 1280x720 30"
+
+[[sample]]
+name = "hap/hap-hdr-x4.mov"
+source = "TouchDesigner 2025.32820 from bars-alpha-bt709.mov"
+sha256 = "95c45a5d2d00b1cb0ff640a0af014927365ba9bf4160bbf5cd03400da1f430e9"
+expected = "HapH Bc6hUnsigned 1280x720 30"
+
+[[sample]]
+name = "hap/hap-hdr.mov"
+source = "TouchDesigner 2025.32820 from bars-alpha-bt709.mov"
+sha256 = "43c7bb2d45028c56efe52ae3f46c50d97a16ce81a585d90e50f633b2d21e6e6a"
+expected = "HapH Bc6hUnsigned 1280x720 30"
+
+[[sample]]
+name = "hap/hap-q-alpha-127x71-1-chunk.mov"
+source = "https://fate-suite.ffmpeg.org/hap/HAPQA_Snappy_1chunk_127x1.mov"
+sha256 = "a58c2f24aec7f83985e220f66e0291d5872c285889d7d4e0dae5090ab913516c"
+expected = "HapM Bc3YCoCg+Bc4 127x71 1"
+
+[[sample]]
+name = "hap/hap-q-alpha-127x71-16-chunks.mov"
+source = "https://fate-suite.ffmpeg.org/hap/HAPQA_Snappy_16chunk_127x1.mov"
+sha256 = "ac23faa358dfcc2f29c27bd775bbe450fa142532c4273eebcd96fc5c219dd81d"
+expected = "HapM Bc3YCoCg+Bc4 127x71 1"
+
+[[sample]]
+name = "hap/hap-q-alpha-127x71-no-snappy.mov"
+source = "https://fate-suite.ffmpeg.org/hap/HAPQA_NoSnappy_127x1.mov"
+sha256 = "58c52a83da3ce248b600822c1a163c3f5d0a05cdea802b26963a895d74476ecf"
+expected = "HapM Bc3YCoCg+Bc4 127x71 1"
+
+[[sample]]
+name = "hap/hap-q-alpha-4096x2160-avf-6-chunks.mov"
+source = "https://d3omao0uy1rjjh.cloudfront.net/hap/Hap_Test_Vidvox_AVF_Batch_Converter.zip"
+member = "Vidvox AVF Batch Converter/Hap_Q_Alpha_AVF_6.mov"
+sha256 = "ff7ab044b00a3639da889d79123e867d77bc745ce3372ed066c71e43c316204a"
+expected = "HapM Bc3YCoCg+Bc4 4096x2160 48"
+
+[[sample]]
+name = "hap/hap-q-alpha-4096x2160-quicktime.mov"
+source = "https://d3omao0uy1rjjh.cloudfront.net/hap/Hap_Test_Vidvox_QuickTime_Codec.zip"
+member = "Vidvox QuickTime Codec/Hap_Q_Alpha_QT.mov"
+sha256 = "d3cad5f2548aed7bd3274da381a9c2f3f9fe77db0d7342436abcbe15f5bc6167"
+expected = "HapM Bc3YCoCg+Bc4 4096x2160 48"
+
+[[sample]]
+name = "hap/hap-q-alpha-4096x2160-touchdesigner-12-chunks.mov"
+source = "https://d3omao0uy1rjjh.cloudfront.net/hap/Hap_Test_Derivative_TouchDesigner.zip"
+member = "Derivative TouchDesigner/TDMovieOutHapQAlpha.mov"
+trim = "first 12 video packets: -i INPUT -frames:v 12 -map 0:v:0 -map_metadata -1 -c copy"
+sha256 = "dcb4f76769633bf00e61c8c23c1c3be47cad2b591ce78a843c8f03a6d8348711"
+expected = "HapM Bc3YCoCg+Bc4 4096x2160 12"
+
+[[sample]]
+name = "hap/hap-q-alpha-4096x2160-touchdesigner-no-snappy.mov"
+source = "https://d3omao0uy1rjjh.cloudfront.net/hap/Hap_Test_Derivative_TouchDesigner.zip"
+member = "Derivative TouchDesigner/TDMovieOutHapQAlphaNoSnappy.mov"
+trim = "first 3 video packets: -ignore_editlist 1 -i INPUT -frames:v 3 -map 0:v:0 -map_metadata -1 -c copy"
+sha256 = "dafe6663ca550e465b11e9d55dfe125eccdc18de6b678798d30f6d4b76124f3d"
+expected = "HapM Bc3YCoCg+Bc4 4096x2160 3"
+
+[[sample]]
+name = "hap/hap-q-alpha-973x734-snappy.mov"
+source = "https://d3omao0uy1rjjh.cloudfront.net/hap/Hap_Test_Odd_Dimensions.zip"
+member = "Odd Dimensions/Hap_Q_Alpha_973x734.mov"
+sha256 = "bef6edb3a88bb2b15e18381d935a84429c31837f9704d1b157f7204af0527f32"
+expected = "HapM Bc3YCoCg+Bc4 973x734 48"
+
+[[sample]]
+name = "hap/hap-q-alpha.mov"
+source = "TouchDesigner 2025.33230 from bars-alpha-bt709.mov"
+sha256 = "e9fafde48319f2dab56767911306e41a7466cafc25ab1ff33b60704cb75cdfb4"
+expected = "HapM Bc3YCoCg+Bc4 1280x720 90"
+
+[[sample]]
+name = "hap/hap-r-1920x1080-vidvox.mov"
+source = "https://d3omao0uy1rjjh.cloudfront.net/downloads/VV_Halloween_2025_HAP_R.zip"
+member = "HAP R/Dancing Ghost Twirl Filled.mov"
+sha256 = "cfe5690fe66a07134703760089dee95fbb45fbfcb5c45f6da5fcbefec2ddbf15"
+expected = "Hap7 Bc7 1920x1080 59"
+
+[[sample]]
+name = "hap/hap-r.mov"
+source = "TouchDesigner 2025.32820 from bars-alpha-bt709.mov"
+sha256 = "e4ab2b32bad21b34af1f33ad45dffe951ca3ff832ea91604f208721c9b38f62d"
+expected = "Hap7 Bc7 1280x720 30"

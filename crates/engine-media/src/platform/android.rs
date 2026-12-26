@@ -1328,7 +1328,10 @@ async fn open_original_decoder(
     // output uses the existing libav owner until that readback path is added.
     if !orientation.hardware_allowed
         || options.acceleration == crate::DecodeAcceleration::Software
-        || options.output == crate::DecodeOutput::CpuBgra8
+        || matches!(
+            options.output,
+            crate::DecodeOutput::CpuBgra8 | crate::DecodeOutput::Blocks
+        )
     {
         drop(input);
         return Ok(Box::new(

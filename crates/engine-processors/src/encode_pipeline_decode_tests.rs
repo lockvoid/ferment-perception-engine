@@ -39,6 +39,13 @@ impl VideoIo for Observed {
             artwork: None,
             duration: None,
             streams: vec![StreamInfo {
+                codec_tag: [0; 4],
+                dxv: None,
+                has_alpha: false,
+                is_rgb: false,
+                all_keyframes: false,
+                still: false,
+                field_order: Default::default(),
                 index: 0,
                 kind: MediaKind::Video,
                 codec: Codec::H264,

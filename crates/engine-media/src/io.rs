@@ -143,23 +143,35 @@ pub enum DecodeOutput {
     /// IOSurface-backed, Metal-compatible bi-planar Y'CbCr `CVPixelBuffer`
     /// (`FrameBuffer::MacOS`) at the stream's own depth, chroma and range —
     /// `420v`/`420f` for eight bits, `x420`/`xf20` deeper, `x422`/`xf22` for
-    /// 4:2:2 ProRes — which VideoToolbox decodes into. The colour is the
+    /// 4:2:2 ProRes — which VideoToolbox decodes into. On Windows a
+    /// D3D11VA decode yields shared Y and UV textures. The colour is the
     /// stream's, HDR included, unconverted. No resize. Where no such decoder
     /// takes the stream (another platform or codec, ProRes 4444 with its
-    /// alpha), opening reports `BackendUnavailable` and the caller decodes to
-    /// the CPU instead.
+    /// alpha), opening reports `BackendUnavailable` and the caller
+    /// must choose how to handle that refusal. This output never falls
+    /// back to software decoding.
     GpuPlanes,
-    /// A PQ or HLG source's own Y'CbCr codes in memory (`FrameBuffer::Ycbcr`)
+    /// An integer source's own Y'CbCr codes in memory (`FrameBuffer::Ycbcr`)
     /// for a GPU to convert as it does `GpuPlanes`: a software decoder's
     /// planes at the stream's depth and chroma, unconverted and unscaled.
     /// Where a hardware decoder would take the stream, `GpuPlanes` is the
-    /// better ask; this is what every other HDR source can still give.
+    /// better ask; this is what every other Y'CbCr source can still give.
     CpuPlanes,
+    /// Untouched block-compressed textures from Hap or DXV, at source extent.
+    Blocks,
 }
+
+/// The rendering adapter's Windows LUID, in native byte order.
+/// Other platforms ignore this value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AdapterLuid(pub [u8; 8]);
 
 /// What a caller may ask of a decoder beyond the stream itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DecodeOptions {
+    /// Required for GPU planes on Windows. The decoder and the renderer
+    /// must share resources on the very same adapter.
+    pub adapter: Option<AdapterLuid>,
     /// None preserves the source extent; Some requests an exact resize.
     /// This does not choose CPU output or software decoding.
     pub output_size: Option<(u32, u32)>,
@@ -171,6 +183,7 @@ impl DecodeOptions {
     /// The measured small CPU-thumbnail policy, explicit at its consumer.
     pub fn software_scaled(size: (u32, u32)) -> Self {
         Self {
+            adapter: None,
             output_size: Some(size),
             acceleration: DecodeAcceleration::Software,
             output: DecodeOutput::Native,
@@ -188,11 +201,17 @@ impl DecodeOptions {
         }
         if matches!(
             self.output,
-            DecodeOutput::GpuPlanes | DecodeOutput::CpuPlanes
+            DecodeOutput::GpuPlanes | DecodeOutput::CpuPlanes | DecodeOutput::Blocks
         ) && self.output_size.is_some()
         {
             return Err(VideoError::InvalidData(
-                "Y'CbCr planes keep the source extent; the GPU scales them".into(),
+                "Planes and blocks keep the source extent; the GPU scales them".into(),
+            ));
+        }
+        #[cfg(windows)]
+        if self.output == DecodeOutput::GpuPlanes && self.adapter.is_none() {
+            return Err(VideoError::InvalidData(
+                "D3D11 GPU planes require the rendering adapter LUID".into(),
             ));
         }
         if self.output == DecodeOutput::GpuPlanes
@@ -217,11 +236,16 @@ impl DecodeOptions {
                     .into(),
             ));
         }
-        if self.output == DecodeOutput::CpuPlanes
-            && (!crate::hdr::is_hdr(color.transfer) || color.bits_per_channel == Some(32))
+        if self.output == DecodeOutput::CpuRgba32Float
+            && color.bits_per_channel.is_some_and(|bits| bits != 32)
         {
             return Err(VideoError::UnsupportedCodec(
-                "CPU Y'CbCr planes are for a PQ or HLG Y'CbCr source".into(),
+                "Float output requires a float32 RGB source".into(),
+            ));
+        }
+        if self.output == DecodeOutput::CpuPlanes && color.bits_per_channel == Some(32) {
+            return Err(VideoError::UnsupportedCodec(
+                "CPU planes require integer Y'CbCr".into(),
             ));
         }
         if self.output == DecodeOutput::GpuPlanes && color.bits_per_channel == Some(32) {
@@ -256,6 +280,11 @@ pub struct EncodedVideo {
 
 #[async_trait(?Send)]
 pub trait DecodeSession: Debug {
+    /// Storage held by the decoder and outstanding GPU pictures, in bytes.
+    fn gpu_bytes(&self) -> u64 {
+        0
+    }
+
     /// Reset at the preceding sync sample without discarding leading pictures.
     /// Frame-accurate consumers select the interval using native presentation
     /// timestamps. Unsupported backends must reject, never emulate `seek`.
@@ -267,6 +296,17 @@ pub trait DecodeSession: Debug {
     /// Reset codec state, seek the demuxer to the previous sync sample, and
     /// discard decoded leading pictures until `target` is reached.
     async fn seek(&mut self, target: MediaTime) -> Result<()>;
+
+    /// Decompress into ordinary caller-owned, readable memory. No slot
+    /// can be reused while a frame still holds it. Only for Blocks output.
+    async fn decode_next_into(
+        &mut self,
+        _buffers: &mut crate::BlockBuffers,
+    ) -> Result<Option<VideoFrame>> {
+        Err(VideoError::UnsupportedCodec(
+            "this decoder does not produce compressed textures".into(),
+        ))
+    }
 
     /// Return the next picture in presentation order.
     async fn decode_next(&mut self) -> Result<Option<VideoFrame>>;

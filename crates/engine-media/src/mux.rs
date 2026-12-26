@@ -140,12 +140,12 @@ pub(crate) fn annex_b_to_length_prefixed(data: &[u8]) -> Result<Vec<u8>> {
         let length = u32::try_from(unit.len())
             .map_err(|_| VideoError::InvalidData("NAL unit exceeds MP4 u32".into()))?;
         output.extend_from_slice(&length.to_be_bytes());
-        output.extend_from_slice(&unit);
+        output.extend_from_slice(unit);
     }
     Ok(output)
 }
 
-fn annex_b_nal_units(data: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn annex_b_nal_units(data: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut cursor = 0usize;
     while cursor + 3 <= data.len() {
@@ -166,7 +166,7 @@ fn annex_b_nal_units(data: &[u8]) -> Vec<Vec<u8>> {
         .filter_map(|(index, (start, width))| {
             let payload_start = start + width;
             let payload_end = starts.get(index + 1).map_or(data.len(), |(next, _)| *next);
-            (payload_start < payload_end).then(|| data[payload_start..payload_end].to_vec())
+            (payload_start < payload_end).then(|| &data[payload_start..payload_end])
         })
         .collect()
 }

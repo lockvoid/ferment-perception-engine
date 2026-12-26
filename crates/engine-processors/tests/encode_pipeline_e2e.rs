@@ -343,20 +343,16 @@ fn the_sdr_variant_of_an_hdr_source_is_derived_from_the_finished_proxy() {
     );
 }
 
-/// The 10-bit read-back path, measured against the real buffer VideoToolbox
-/// hands us for an HDR proxy (`x420`, 10-bit codes right-aligned in 16-bit
-/// words). A flat mid-grey encoded as HEVC Main10 with BT.2020/PQ tags comes
-/// back at 77-78 rather than 128, and that is NOT a narrowing bug — the same
-/// grey through the 8-bit lane with the SAME tags round-trips to exactly
-/// 128.0, so the shift is VideoToolbox inverse-tone-mapping display-referred
-/// RGB into PQ on the encode side. Taking the high byte of each word instead
-/// of dividing by four reads the frame as near-black, so this band is a live
-/// guard on the layout.
+/// The grey is fed as a PQ signal, so Main10 must hold its limited-range code
+/// unconverted. Check the luma libav decodes independently against that code,
+/// then VideoToolbox's readback against the luma. CoreVideo stores the ten significant
+/// bits at the top of each word, whereas CpuPlanes puts them at the bottom.
 #[test]
 fn a_ten_bit_hdr_output_reads_back_at_the_measured_pq_level() {
     use ferment_engine_media::{
-        ColorInfo, ColorMatrix, ColorRange, CpuFrame, CpuPixelFormat, MediaTime, MuxFormat,
-        MuxSettings, Muxer, TimeBase, VideoMuxTrack,
+        ColorInfo, ColorMatrix, ColorRange, CpuFrame, CpuPixelFormat, DecodeAcceleration,
+        DecodeOptions, DecodeOutput, FrameBuffer, MediaTime, MuxFormat, MuxSettings, Muxer,
+        TimeBase, VideoIo, VideoMuxTrack, platform::libav::LibavVideoIo,
     };
 
     const FED_GREY: u8 = 128;
@@ -370,7 +366,6 @@ fn a_ten_bit_hdr_output_reads_back_at_the_measured_pq_level() {
     )
     .unwrap();
 
-    let mut means = Vec::new();
     for (label, codec, profile, bits) in [
         ("h264-8bit", Codec::H264, "high", 8u8),
         ("hevc-10bit", Codec::Hevc, "main10", 10),
@@ -453,19 +448,53 @@ fn a_ten_bit_hdr_output_reads_back_at_the_measured_pq_level() {
             .to_cpu_rgb()
             .expect("a ten-bit HDR buffer converts to CPU RGB");
         let sum: u64 = cpu.data.iter().map(|byte| u64::from(*byte)).sum();
-        means.push((label, sum as f64 / cpu.data.len() as f64));
-    }
+        let mean = sum as f64 / cpu.data.len() as f64;
+        if bits == 8 {
+            assert!(
+                (mean - f64::from(FED_GREY)).abs() < 1.0,
+                "the 8-bit lane must round-trip the fed grey, got {mean}"
+            );
+            continue;
+        }
 
-    let eight_bit = means[0].1;
-    let ten_bit = means[1].1;
-    assert!(
-        (eight_bit - f64::from(FED_GREY)).abs() < 1.0,
-        "the 8-bit lane must round-trip the fed grey, got {eight_bit}"
-    );
-    assert!(
-        (60.0..100.0).contains(&ten_bit),
-        "ten-bit read-back left its measured band (77.7): {ten_bit}"
-    );
+        assert_eq!(stream.color.transfer, TransferCharacteristic::Pq);
+        assert_eq!(stream.color.range, ColorRange::Limited);
+        let mut reference = futures_executor::block_on(LibavVideoIo.open_decoder_with(
+            &output,
+            stream.index,
+            DecodeOptions {
+                output: DecodeOutput::CpuPlanes,
+                acceleration: DecodeAcceleration::Software,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let decoded = futures_executor::block_on(reference.decode_next())
+            .unwrap()
+            .unwrap();
+        let FrameBuffer::Ycbcr(planes) = decoded.buffer else {
+            panic!("missing software reference planes");
+        };
+        assert_eq!(planes.depth, 10);
+        let codes = planes
+            .luma
+            .chunks_exact(2)
+            .map(|pair| f64::from(u16::from_le_bytes([pair[0], pair[1]])));
+        assert_eq!(codes.len(), 64 * 48);
+        let y = codes.sum::<f64>() / (64. * 48.);
+        // The fed grey is already a PQ signal (128/255), so its code is 503.7; VideoToolbox writes 505.
+        let fed = 64. + 876. * f64::from(FED_GREY) / 255.;
+        assert!(
+            (y - fed).abs() <= 4.0,
+            "the encoder wrote Y={y} for a grey whose code is {fed}"
+        );
+        let expected = (y - 64.) * 255. / (940. - 64.);
+        assert!((1.0..254.0).contains(&expected), "grey was clipped: {y}");
+        assert!(
+            (mean - expected).abs() < 2.0,
+            "Main10 grey read back as {mean}, expected {expected} from Y={y}"
+        );
+    }
 }
 
 /// Determinism, measured rather than asserted in the abstract: the rate is a

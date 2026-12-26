@@ -66,14 +66,23 @@ fn have(tool: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Removes a test's scratch directory, also when the test fails.
+struct Scrub(PathBuf);
+
+impl Drop for Scrub {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn the_download_path_fetches_verifies_and_unpacks_a_mirror() {
     let root = repository_root();
     let version = pinned_version(&root);
     let build = pinned_build(&root);
     let target = current_target();
-    let vendor = root.join("vendor/ffmpeg");
-    let provisioned = vendor.join(&target);
+    let provisioned = provisioned(&root);
+    let vendor = provisioned.parent().unwrap();
 
     if !provisioned.join("include/libavcodec/avcodec.h").exists() {
         println!("SKIP the_download_path…: no provisioned {target} tree to mirror");
@@ -90,12 +99,6 @@ fn the_download_path_fetches_verifies_and_unpacks_a_mirror() {
     let into = scratch.join("vendor");
     std::fs::create_dir_all(&mirror).expect("scratch mirror directory");
     std::fs::create_dir_all(&into).expect("scratch vendor directory");
-    struct Scrub(PathBuf);
-    impl Drop for Scrub {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
     let _scrub = Scrub(scratch.clone());
 
     // The mirror: the same archive shape `--package` produces, so the script
@@ -108,7 +111,7 @@ fn the_download_path_fetches_verifies_and_unpacks_a_mirror() {
             r#"tar --use-compress-program "zstd -1" -cf "$0" -C "$1" "$2""#,
         ])
         .arg(&name)
-        .arg(&vendor)
+        .arg(vendor)
         .arg(&target)
         .current_dir(&mirror)
         .status()
@@ -250,10 +253,7 @@ fn linked_libraries(library: &Path) -> Vec<String> {
 #[test]
 fn the_vendored_libraries_link_nothing_outside_the_system() {
     let root = repository_root();
-    let lib = root
-        .join("vendor/ffmpeg")
-        .join(current_target())
-        .join("lib");
+    let lib = provisioned(&root).join("lib");
     if !lib.is_dir() {
         println!("SKIP the_vendored_libraries…: run `just provision-ffmpeg-mac` first");
         return;
@@ -277,8 +277,8 @@ fn the_vendored_libraries_link_nothing_outside_the_system() {
         }
     }
     assert!(
-        checked >= 6,
-        "expected the six libav* dylibs, saw {checked}"
+        checked == 7,
+        "expected the seven libav* dylibs, saw {checked}"
     );
     assert!(
         offenders.is_empty(),
@@ -297,7 +297,7 @@ fn the_vendored_libraries_link_nothing_outside_the_system() {
 #[test]
 fn the_dependency_predicate_rejects_a_homebrew_built_library() {
     // Pure cases first: these hold with or without Homebrew on the box.
-    assert!(is_system_dependency("@rpath/libavutil.60.dylib"));
+    assert!(is_system_dependency("@rpath/libavutil.61.dylib"));
     assert!(is_system_dependency("/usr/lib/libSystem.B.dylib"));
     assert!(is_system_dependency(
         "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox"
@@ -321,4 +321,439 @@ fn the_dependency_predicate_rejects_a_homebrew_built_library() {
         "Homebrew's libavcodec links only system paths, which cannot be right — \
          the predicate has stopped rejecting anything",
     );
+}
+
+#[test]
+fn desktop_build_has_both_tools_and_all_shared_libraries() {
+    let root = repository_root();
+    assert_eq!(pinned_version(&root), "9.1");
+    assert_eq!(pinned_build(&root), "6");
+    let dir = provisioned(&root);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("BUILD")).unwrap().trim(),
+        format!("{}-6", pinned_version(&root))
+    );
+    for lib in [
+        "avcodec",
+        "avdevice",
+        "avfilter",
+        "avformat",
+        "avutil",
+        "swresample",
+        "swscale",
+    ] {
+        let link = if cfg!(windows) {
+            format!("{lib}.lib")
+        } else {
+            format!("lib{lib}.{}", std::env::consts::DLL_EXTENSION)
+        };
+        assert!(dir.join("lib").join(&link).is_file(), "missing {link}");
+    }
+    let header = std::fs::read_to_string(dir.join("include/libavcodec/avcodec.h")).unwrap();
+    assert!(header.contains("int av_dxv_texture("));
+    for tool in ["ffmpeg", "ffprobe"] {
+        let program = dir
+            .join("bin")
+            .join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
+        let version = Command::new(&program).arg("-version").output().unwrap();
+        assert!(version.status.success(), "{program:?} failed to start");
+        let text = String::from_utf8(version.stdout).unwrap();
+        assert!(text.contains(&format!("{tool} version {}", pinned_version(&root))));
+        #[cfg(target_arch = "aarch64")]
+        for flag in ["--disable-arm-crc", "--disable-pmull"] {
+            assert!(
+                text.contains(flag),
+                "{program:?} lacks {flag} for GPL-free ARM CRC"
+            );
+        }
+        for flag in ["--enable-gpl", "--enable-version3", "--enable-nonfree"] {
+            assert!(!text.contains(flag), "{program:?} contains {flag}");
+        }
+        #[cfg(target_os = "macos")]
+        assert!(
+            linked_libraries(&program)
+                .iter()
+                .all(|p| is_system_dependency(p))
+        );
+    }
+}
+
+fn provisioned(root: &Path) -> PathBuf {
+    std::env::var_os("FFMPEG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("vendor/ffmpeg").join(current_target()))
+        .canonicalize()
+        .expect("FFmpeg must be provisioned for the host")
+}
+
+#[test]
+fn desktop_component_manifests_cover_the_release_contract() {
+    let root = repository_root();
+    for target in [
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+    ] {
+        let components =
+            std::fs::read_to_string(root.join(format!("scripts/ffmpeg-components/{target}.txt")))
+                .unwrap();
+        let entries: Vec<_> = components.lines().collect();
+        assert!(entries.windows(2).all(|pair| pair[0] < pair[1]));
+        for item in [
+            "decoder dxv_decoder",
+            "decoder notchlc_decoder",
+            "decoder libdav1d_decoder",
+            "decoder webp_anim_decoder",
+            "decoder libvpx_vp8_decoder",
+            "decoder libvpx_vp9_decoder",
+            "decoder libopus_decoder",
+            "encoder libmp3lame_encoder",
+            "encoder libopus_encoder",
+            "encoder libvpx_vp8_encoder",
+            "encoder libvpx_vp9_encoder",
+            "encoder libwebp_anim_encoder",
+            "encoder libwebp_encoder",
+            "encoder hap_encoder",
+            "encoder prores_ks_encoder",
+            "filter zscale_filter",
+            "filter bwdif_filter",
+            "filter drawtext_filter",
+            "filter subtitles_filter",
+            "filter ass_filter",
+            "protocol libsrt_protocol",
+            "indev lavfi_indev",
+        ] {
+            assert!(entries.contains(&item), "missing {item} in {target}");
+        }
+        for item in [
+            "filter perlin_filter",
+            "filter codecview_filter",
+            "filter removegrain_filter",
+            "decoder vvc_decoder",
+            "demuxer vvc_demuxer",
+            "indev vfwcap_indev",
+        ] {
+            assert!(!entries.contains(&item), "unexpected {item} in {target}");
+        }
+        assert!(!entries.iter().any(|line| line.contains("_cuvid_")));
+        let required: &[&str] = match target {
+            "aarch64-apple-darwin" => &[
+                "decoder ac3_at_decoder",
+                "decoder eac3_at_decoder",
+                "encoder h264_videotoolbox_encoder",
+                "encoder hevc_videotoolbox_encoder",
+                "encoder prores_videotoolbox_encoder",
+                "indev avfoundation_indev",
+                "protocol https_protocol",
+            ],
+            "x86_64-pc-windows-msvc" => &[
+                "encoder h264_mf_encoder",
+                "encoder hevc_mf_encoder",
+                "encoder h264_nvenc_encoder",
+                "encoder hevc_nvenc_encoder",
+                "indev dshow_indev",
+                "indev gdigrab_indev",
+                "protocol https_protocol",
+            ],
+            _ => &[],
+        };
+        for item in required {
+            assert!(entries.contains(item), "missing {item} in {target}");
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// The refusals and the source cache, in a checkout of their own.
+//
+// Both scripts find their tree from their own path, so a copy under a scratch
+// root keeps every directory they write or remove away from this checkout.
+
+/// A scratch root with the named files of `scripts/` copied into it.
+fn sandbox(name: &str, files: &[&str]) -> Scrub {
+    let scratch =
+        std::env::temp_dir().join(format!("ferment-ffmpeg-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    for file in files {
+        let copy = scratch.join("scripts").join(file);
+        std::fs::create_dir_all(copy.parent().unwrap()).expect("scratch scripts directory");
+        std::fs::copy(repository_root().join("scripts").join(file), copy)
+            .unwrap_or_else(|error| panic!("copying {file}: {error}"));
+    }
+    Scrub(scratch)
+}
+
+/// Runs the sandbox's `provision-ffmpeg`. `curl` is a shell function, so no
+/// test reaches the network: it writes `body` to the output file and returns
+/// `status`.
+fn provision_offline(
+    sandbox: &Scrub,
+    args: &[&str],
+    env: &[(&str, &Path)],
+    body: &str,
+    status: u8,
+) -> std::process::Output {
+    let mut command = bash();
+    command
+        .args([
+            "-c",
+            r#"curl() {
+                while [[ "$1" != -o ]]; do shift; done
+                printf %s "$FAKE_BODY" >"$2"
+                return "$FAKE_STATUS"
+            }
+            export -f curl
+            exec bash "$0" "$@""#,
+        ])
+        .arg(sandbox.0.join("scripts/provision-ffmpeg"))
+        .args(args)
+        .env("FAKE_BODY", body)
+        .env("FAKE_STATUS", status.to_string())
+        .env("FERMENT_FFMPEG_VENDOR", sandbox.0.join("vendor/ffmpeg"));
+    for name in [
+        "FFMPEG_SOURCE_DIR",
+        "FERMENT_FFMPEG_MIRROR",
+        "FFMPEG_VERSION",
+        "FFMPEG_BUILD",
+    ] {
+        command.env_remove(name);
+    }
+    command.envs(env.iter().copied());
+    command.output().expect("scripts/provision-ffmpeg runs")
+}
+
+#[test]
+fn an_unknown_target_is_refused_before_any_directory_is_touched() {
+    let sandbox = sandbox("target", &["provision-ffmpeg"]);
+    let neighbour = sandbox.0.join("vendor/onnxruntime/keep");
+    std::fs::create_dir_all(neighbour.parent().unwrap()).unwrap();
+    std::fs::write(&neighbour, "keep").unwrap();
+    for target in ["../onnxruntime", "aarch64-apple-darwin/..", "host", "."] {
+        for args in [&[target][..], &[target, "--build"]] {
+            let run = provision_offline(&sandbox, args, &[], "", 22);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success(), "{args:?} was accepted");
+            assert!(
+                stderr.contains(&format!("unknown target {target}")),
+                "{args:?}: {stderr}"
+            );
+        }
+    }
+    assert!(neighbour.is_file());
+    assert!(!sandbox.0.join("vendor/ffmpeg").exists());
+    assert!(!sandbox.0.join("tmp").exists());
+}
+
+#[test]
+fn a_target_without_a_component_list_is_refused_up_front() {
+    let sandbox = sandbox("components", &["provision-ffmpeg"]);
+    let build = pinned_build(&repository_root());
+    for target in ["x86_64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        for args in [&[target][..], &[target, "--build"]] {
+            let run = provision_offline(&sandbox, args, &[], "", 22);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success(), "{args:?} was accepted");
+            assert!(
+                stderr.contains(&format!(
+                    "no verified component list for {target}: build {build} is produced for \
+                     aarch64-apple-darwin, x86_64-pc-windows-msvc and x86_64-unknown-linux-gnu"
+                )),
+                "{args:?}: {stderr}"
+            );
+        }
+    }
+    assert!(!sandbox.0.join("vendor").exists());
+    assert!(!sandbox.0.join("tmp").exists());
+
+    // Android has no list either, on purpose: its narrow build is not gated by
+    // one. It must still reach the download.
+    let run = provision_offline(&sandbox, &["aarch64-linux-android"], &[], "", 22);
+    assert!(!run.status.success());
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("fetching"),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn an_unverified_source_tree_cannot_be_packaged() {
+    let sandbox = sandbox("source-dir", &["provision-ffmpeg"]);
+    let source = sandbox.0.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    let run = provision_offline(
+        &sandbox,
+        &["x86_64-pc-windows-msvc", "--build", "--package"],
+        &[("FFMPEG_SOURCE_DIR", &source)],
+        "",
+        22,
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success());
+    assert!(
+        stderr.contains("--package needs the pinned source"),
+        "{stderr}"
+    );
+    assert!(!sandbox.0.join("tmp").exists());
+}
+
+#[test]
+fn the_source_archive_gets_its_name_only_after_its_digest_is_verified() {
+    let sandbox = sandbox("source-cache", &["provision-ffmpeg"]);
+    let version = pinned_version(&repository_root());
+    let archive = sandbox
+        .0
+        .join(format!("tmp/ffmpeg-src/ffmpeg-{version}.tar.xz"));
+    let part = archive.with_extension("xz.part");
+    let args = ["x86_64-pc-windows-msvc", "--build"];
+
+    let interrupted = provision_offline(&sandbox, &args, &[], "half", 18);
+    assert!(!interrupted.status.success());
+    assert!(
+        !archive.exists(),
+        "an interrupted download kept the final name"
+    );
+
+    let wrong = provision_offline(&sandbox, &args, &[], "other bytes", 0);
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("digest mismatch"));
+    assert!(!archive.exists(), "an unverified download kept the name");
+
+    // The same fetch with the digest it expects. The bytes are no archive, so
+    // the run still stops at the extraction that follows.
+    let body = "the pinned bytes";
+    let script = sandbox.0.join("scripts/provision-ffmpeg");
+    let digest: String = Sha256::digest(body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let pinned: String = std::fs::read_to_string(&script)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            if line.starts_with("FFMPEG_SOURCE_SHA256=") {
+                format!("FFMPEG_SOURCE_SHA256=\"{digest}\"\n")
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    std::fs::write(&script, pinned).unwrap();
+    provision_offline(&sandbox, &args, &[], body, 0);
+    assert_eq!(std::fs::read_to_string(&archive).unwrap(), body);
+    assert!(!part.exists());
+}
+
+#[test]
+fn published_patches_carry_the_build_number() {
+    if !have("zstd") || !have("tar") {
+        println!("SKIP published_patches…: tar + zstd are needed to stage an artifact");
+        return;
+    }
+    let root = repository_root();
+    let version = pinned_version(&root);
+    let artifact = format!("{version}-{}", pinned_build(&root));
+    let patches = ["0001-dxv-texture.patch", "0002-notchlc-alpha.patch"];
+    let sandbox = sandbox(
+        "publish",
+        &[
+            "ffmpeg-publish",
+            "ffmpeg-patches/0001-dxv-texture.patch",
+            "ffmpeg-patches/0002-notchlc-alpha.patch",
+        ],
+    );
+    let at = |path: &str| sandbox.0.join(path);
+
+    // Stand-in source archives, with the two files the script pins them in.
+    let cache = at("tmp/ffmpeg-src");
+    let mirror = at("mirror");
+    let staged = at(&format!("dist/ffmpeg-publish/{version}"));
+    for dir in [&cache, &mirror, &staged] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let source = format!("ffmpeg-{version}.tar.xz");
+    let sources = [source.as_str(), "lame-1.tar.gz", "fribidi-1.tar.xz"];
+    for name in sources {
+        std::fs::write(cache.join(name), name).unwrap();
+        std::fs::copy(cache.join(name), mirror.join(name)).unwrap();
+    }
+    let digest = |name: &str| sha256_hex(&cache.join(name));
+    std::fs::write(
+        at("scripts/provision-ffmpeg"),
+        format!("FFMPEG_SOURCE_SHA256=\"{}\"\n", digest(sources[0])),
+    )
+    .unwrap();
+    std::fs::write(
+        at("scripts/ffmpeg-sources.txt"),
+        format!(
+            "lame 1 url {} {}\nfribidi 1 url {} {}\n",
+            digest(sources[1]),
+            sources[1],
+            digest(sources[2]),
+            sources[2]
+        ),
+    )
+    .unwrap();
+    for target in [
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+    ] {
+        let include = staged.join(target).join("include/libavutil");
+        std::fs::create_dir_all(&include).unwrap();
+        std::fs::write(include.join("avconfig.h"), "").unwrap();
+        let name = format!("ffmpeg-{artifact}-{target}-lgpl-shared.tar.zst");
+        let packed = bash()
+            .args([
+                "-c",
+                r#"tar --use-compress-program "zstd -1" -cf "$0" "$1""#,
+            ])
+            .args([&name, target])
+            .current_dir(&staged)
+            .status()
+            .unwrap();
+        assert!(packed.success());
+        let sidecar = format!("{name}.sha256");
+        std::fs::write(
+            staged.join(&sidecar),
+            format!("{}  {name}\n", sha256_hex(&staged.join(&name))),
+        )
+        .unwrap();
+        for file in [&name, &sidecar] {
+            std::fs::copy(staged.join(file), mirror.join(file)).unwrap();
+        }
+    }
+
+    let publish = |args: &[&str]| {
+        let run = bash()
+            .arg(at("scripts/ffmpeg-publish"))
+            .args(args)
+            .env_remove("FFMPEG_VERSION")
+            .env_remove("FFMPEG_BUILD")
+            .output()
+            .expect("scripts/ffmpeg-publish runs");
+        let text = String::from_utf8_lossy(&run.stdout).into_owned();
+        (run.status.success(), text)
+    };
+    let (staged_well, commands) = publish(&[]);
+    assert!(staged_well, "{commands}");
+    for patch in patches {
+        let published = format!("ffmpeg-{artifact}-{patch}");
+        assert!(
+            commands.contains(&format!(
+                "aws s3 cp scripts/ffmpeg-patches/{patch} \
+                 s3://BUCKET/ferment/studio/vendor/ffmpeg/{version}/{published} "
+            )),
+            "{patch} has no upload under its build number:\n{commands}"
+        );
+        std::fs::copy(
+            at(&format!("scripts/ffmpeg-patches/{patch}")),
+            mirror.join(published),
+        )
+        .unwrap();
+    }
+
+    let base = format!("file://{}", mirror.display());
+    let (served_well, report) = publish(&["--check", "--base", &base]);
+    assert!(served_well, "{report}");
 }

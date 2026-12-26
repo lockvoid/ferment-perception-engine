@@ -226,21 +226,23 @@ fn gpu_planes_hold_the_stream_s_own_codes_in_an_uncompressed_bi_planar_layout() 
         ..Default::default()
     };
     let open = |path: &Path, options| block_on(LibavVideoIo.open_decoder_with(path, 0, options));
+    // The 64x48 fixtures may require software. Use hardware-sized inputs
+    // for positive GPU guarantees, and probe the tiny case separately.
+    let root = std::env::var_os("FERMENT_GATE_CLIPS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gpu"));
     for (name, format) in [
+        ("ref16.mp4", kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
         (
-            "h264-gop4.mp4",
+            "hevc-8.mp4",
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         ),
         (
-            "hevc-gop5.mov",
-            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-        ),
-        (
-            "prores-standard.mov",
+            "proxy.mov",
             kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
         ),
     ] {
-        let mut decoder = open(&fixture_path(name), planes).unwrap();
+        let mut decoder = open(&root.join(name), planes).unwrap();
         let frame = block_on(decoder.decode_next()).unwrap().unwrap();
         let FrameBuffer::MacOS(buffer) = &frame.buffer else {
             panic!("{name}: not GPU planes");
@@ -250,46 +252,8 @@ fn gpu_planes_hold_the_stream_s_own_codes_in_an_uncompressed_bi_planar_layout() 
         assert_eq!(CVPixelBufferGetPlaneCount(buffer), 2, "{name}");
     }
 
-    let root = std::env::temp_dir().join(format!("ferment-gpu-planes-{}", std::process::id()));
-    std::fs::create_dir(&root).expect("new owned HDR fixture directory");
     let path = root.join("hlg.mp4");
     let codes = [64u16, 397, 721, 940];
-    let bands = format!(
-        "format=yuv420p10le,geq=lum='if(lt(X\\,32)\\,{}\\,if(lt(X\\,64)\\,{}\\,if(lt(X\\,96)\\,{}\\,{})))':cb=512:cr=512",
-        codes[0], codes[1], codes[2], codes[3]
-    );
-    assert!(
-        std::process::Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:size=128x96:rate=10:duration=0.1",
-                "-vf",
-                &bands,
-                "-c:v",
-                "libx265",
-                "-x265-params",
-                "lossless=1:log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited",
-                "-pix_fmt",
-                "yuv420p10le",
-                "-colorspace",
-                "bt2020nc",
-                "-color_primaries",
-                "bt2020",
-                "-color_trc",
-                "arib-std-b67",
-                "-color_range",
-                "tv",
-            ])
-            .arg(&path)
-            .status()
-            .unwrap()
-            .success()
-    );
     let mut decoder = open(&path, planes).unwrap();
     let frame = block_on(decoder.decode_next()).unwrap().unwrap();
     let FrameBuffer::MacOS(buffer) = &frame.buffer else {
@@ -311,7 +275,7 @@ fn gpu_planes_hold_the_stream_s_own_codes_in_an_uncompressed_bi_planar_layout() 
         let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
         let words = (0..4)
             .map(|band| {
-                let at = 48 * stride + (band * 32 + 16) * 2;
+                let at = 48 * stride + (band * 64 + 32) * 2;
                 u16::from_le_bytes([*base.add(at), *base.add(at + 1)])
             })
             .collect();
@@ -323,7 +287,7 @@ fn gpu_planes_hold_the_stream_s_own_codes_in_an_uncompressed_bi_planar_layout() 
     // takes them through the matrix as they are, without tone mapping.
     let rgb = frame.to_cpu_rgb().unwrap();
     for (band, level) in [0u8, 97, 191, 255].into_iter().enumerate() {
-        let at = 48 * rgb.stride + (band * 32 + 16) * 3;
+        let at = 48 * rgb.stride + (band * 64 + 32) * 3;
         let pixel = &rgb.data[at..at + 3];
         assert!(
             pixel.iter().all(|value| value.abs_diff(level) <= 1),
@@ -360,7 +324,6 @@ fn gpu_planes_hold_the_stream_s_own_codes_in_an_uncompressed_bi_planar_layout() 
         ),
         Err(VideoError::InvalidData(_))
     ));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Twelve frames, not eleven. The twelfth only comes out if the decoder is
@@ -421,7 +384,7 @@ fn macos_frames_stay_on_the_gpu() {
 
 /// The software path still decodes, and still decodes correctly.
 ///
-/// It is reached two ways: `FERMENT_LIBAV_SOFTWARE` forces it, and a scaled
+/// It is reached two ways: explicit software selection forces it, and a scaled
 /// request takes it by design (a small CPU-side picture is cheaper decoded in
 /// software than decoded on the GPU, scaled there and read back). This
 /// asserts the second, because it is the one a user actually hits — the

@@ -56,6 +56,13 @@ fn fixture(rate: Option<(u32, u32)>) -> (crate::EncodeBackends, Arc<CapturingVid
     let clock = TimeBase::new_unchecked(1, 90000);
     let duration = Some(MediaTime::new(180000, clock));
     let stream = StreamInfo {
+        codec_tag: [0; 4],
+        dxv: None,
+        has_alpha: false,
+        is_rgb: false,
+        all_keyframes: false,
+        still: false,
+        field_order: Default::default(),
         index: 0,
         kind: MediaKind::Video,
         codec: Codec::H264,

@@ -42,6 +42,10 @@ impl TimeBase {
     }
 
     pub fn rescale(self, ticks: i64, destination: Self) -> i64 {
+        self.convert(ticks, destination, false)
+    }
+
+    fn convert(self, ticks: i64, destination: Self, round_up: bool) -> i64 {
         let numerator = i128::from(ticks)
             .saturating_mul(i128::from(self.numerator))
             .saturating_mul(i128::from(destination.denominator));
@@ -50,7 +54,7 @@ impl TimeBase {
         if denominator == 0 {
             return 0;
         }
-        let value = numerator / denominator;
+        let value = numerator / denominator + i128::from(round_up && numerator % denominator > 0);
         value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 }
@@ -77,6 +81,15 @@ impl MediaTime {
         self.time_base.seconds_for(self.value)
     }
 
+    /// An exact seek accepts the first presentation at or after the
+    /// requested instant. The demuxer still seeks back to a sync packet.
+    pub(crate) fn first_tick_at_or_after(self, destination: TimeBase) -> Self {
+        Self::new(
+            self.time_base.convert(self.value, destination, true),
+            destination,
+        )
+    }
+
     pub fn rescale(self, destination: TimeBase) -> Self {
         Self::new(self.time_base.rescale(self.value, destination), destination)
     }
@@ -91,6 +104,15 @@ mod tests {
         let source = TimeBase::new(1, 90_000).unwrap();
         let destination = TimeBase::new(1, 1_000).unwrap();
         assert_eq!(source.rescale(225_000, destination), 2_500);
+    }
+
+    #[test]
+    fn first_tick_obeys_the_lower_bound_on_both_sides_of_zero() {
+        let clock = TimeBase::new(1, 30).unwrap();
+        for (millis, tick) in [(-101, -3), (-1, 0), (0, 0), (1, 1), (100, 3), (101, 4)] {
+            let request = MediaTime::new(millis, TimeBase::MILLISECONDS);
+            assert_eq!(request.first_tick_at_or_after(clock).value, tick);
+        }
     }
 
     #[test]

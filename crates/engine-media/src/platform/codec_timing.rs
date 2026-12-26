@@ -100,9 +100,7 @@ impl DecodedTimeline {
     /// container duration and a zero origin when metadata is missing; neither
     /// fallback proves the last picture's end. This context closes immediately.
     pub(super) fn open(source: &Path, stream_index: u32) -> Result<Self> {
-        crate::platform::libav::init()?;
-        let input = ffmpeg_next::format::input(source)
-            .map_err(|error| VideoError::Demux(format!("{}: {error}", source.display())))?;
+        let input = crate::platform::libav::input::Input::path(source)?;
         let stream = input
             .stream(stream_index as usize)
             .ok_or_else(|| VideoError::InvalidData(format!("no video stream {stream_index}")))?;

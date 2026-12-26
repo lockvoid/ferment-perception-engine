@@ -1,7 +1,9 @@
 //! Editing proxies through the shipped libav: ProRes 422 Proxy with every
 //! picture a key frame, the short edge capped, and the source's own
 //! timestamps, colour tags and orientation.
-use ferment_engine_media::platform::libav::{LibavVideoIo, PacketReader, probe, write_proxy};
+use ferment_engine_media::platform::libav::{
+    LibavVideoIo, PacketReader, ProxyCodec, ProxyPlan, probe, write_proxy,
+};
 use ferment_engine_media::{
     Codec, DecodeAcceleration, DecodeOptions, MediaInput, ProResProfile, TransferCharacteristic,
     VideoIo,
@@ -130,10 +132,17 @@ fn a_long_gop_hlg_clip_becomes_an_intra_prores_proxy_with_its_own_timing_and_col
     let source = long_gop_hlg(root.path());
     let output = root.path().join("proxy.mov");
     let mut done = Vec::new();
-    let report = write_proxy(input(&source), 0, &output, 180, &mut |share| {
-        done.push(share);
-        true
-    })
+    let plan = ProxyPlan::preferred(180);
+    let report = block_on(write_proxy(
+        input(&source),
+        0,
+        &output,
+        plan,
+        &mut |share| {
+            done.push(share);
+            true
+        },
+    ))
     .unwrap();
     assert_eq!((report.width, report.height), (320, 180), "{report:?}");
     assert_eq!(report.pictures, 60);
@@ -144,7 +153,15 @@ fn a_long_gop_hlg_clip_becomes_an_intra_prores_proxy_with_its_own_timing_and_col
     let original = original.video_streams().next().unwrap();
     let info = probe(&output).unwrap();
     let proxy = info.video_streams().next().unwrap();
-    assert_eq!(proxy.codec, Codec::ProRes(ProResProfile::Proxy));
+    assert_eq!(
+        proxy.codec,
+        match plan.codec {
+            ProxyCodec::ProRes => Codec::ProRes(ProResProfile::Proxy),
+            ProxyCodec::Hevc => Codec::Hevc,
+            ProxyCodec::H264 => Codec::H264,
+            ProxyCodec::HapAlpha | ProxyCodec::HapQ => panic!("unexpected RGB proxy for HLG"),
+        }
+    );
     assert_eq!((proxy.width, proxy.height), (Some(320), Some(180)));
     assert_eq!(proxy.color.transfer, TransferCharacteristic::Hlg);
     assert_eq!(proxy.color.primaries, original.color.primaries);
@@ -172,16 +189,16 @@ fn a_proxy_stops_when_its_progress_says_so() {
     let root = Folder::new("cancel");
     let source = long_gop_hlg(root.path());
     let mut calls = 0;
-    let stopped = write_proxy(
+    let stopped = block_on(write_proxy(
         input(&source),
         0,
         &root.path().join("proxy.mov"),
-        180,
+        ProxyPlan::preferred(180),
         &mut |_| {
             calls += 1;
             calls < 5
         },
-    );
+    ));
     assert!(stopped.is_err());
     assert_eq!(calls, 5);
 }
