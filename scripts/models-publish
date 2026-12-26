@@ -438,7 +438,9 @@ def upload_plan(raw, folders, base):
     print("\nUpload, in this order — payload immutable first, manifests last and")
     print("short-cached (a stale manifest at the edge is the one failure this")
     print("layout can produce):\n")
-    target = base.replace("https://public.lockvoid.com/", "s3://BUCKET/")
+    # Printed as written: the shell that runs the commands expands the bucket,
+    # and stops when it is not set. `.env.example` lists what that shell needs.
+    target = base.replace("https://public.lockvoid.com/", "s3://${FERMENT_CDN_S3_BUCKET:?}/")
     print("  # 1. the Core ML prefixes (--delete: a file dropped from a model")
     print("  #    must stop existing rather than linger under the new manifest)")
     for entry in folders:

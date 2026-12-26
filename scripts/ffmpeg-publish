@@ -9,7 +9,8 @@
 #
 # Nothing here uploads. `aws s3 cp` is the human step, exactly as it is for
 # `scripts/models-publish` — this script's job is to refuse to print a command
-# for an artifact that does not verify.
+# for an artifact that does not verify. The printed commands name the bucket
+# as a shell variable; `.env.example` lists what that shell needs.
 #
 # The upload set for a version includes:
 #
@@ -51,7 +52,10 @@ done < "$ROOT/scripts/ffmpeg-sources.txt"
 ((${#SOURCES[@]} == 3)) || { echo "Incomplete source manifest" >&2; exit 1; }
 
 CDN_BASE="https://public.lockvoid.com/ferment/studio/vendor/ffmpeg/$VERSION"
-S3_BASE="s3://BUCKET/ferment/studio/vendor/ffmpeg/$VERSION"
+# Printed as written: the shell that runs the commands expands the bucket, and
+# stops when it is not set.
+# shellcheck disable=SC2016
+S3_BASE='s3://${FERMENT_CDN_S3_BUCKET:?}/ferment/studio/vendor/ffmpeg/'"$VERSION"
 
 sha256_of() {
     if command -v shasum >/dev/null 2>&1; then

@@ -742,7 +742,7 @@ fn published_patches_carry_the_build_number() {
         assert!(
             commands.contains(&format!(
                 "aws s3 cp scripts/ffmpeg-patches/{patch} \
-                 s3://BUCKET/ferment/studio/vendor/ffmpeg/{version}/{published} "
+                 s3://${{FERMENT_CDN_S3_BUCKET:?}}/ferment/studio/vendor/ffmpeg/{version}/{published} "
             )),
             "{patch} has no upload under its build number:\n{commands}"
         );
