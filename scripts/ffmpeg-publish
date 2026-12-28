@@ -19,6 +19,7 @@
 #   ffmpeg-<version>.tar.xz, lame-*.tar.gz, fribidi-*.tar.xz      the LGPL source offer
 #   ffmpeg-<version>-<build>-0001-dxv-texture.patch                local FFmpeg changes
 #   ffmpeg-<version>-<build>-0002-notchlc-alpha.patch
+#   ffmpeg-9.1-<build>-0003-hevc-flush.patch                      from build 7
 #
 # <build> is `scripts/provision-ffmpeg`'s BUILD: the same release compiled
 # with a different whitelist is a different, differently named object, because
@@ -35,7 +36,7 @@ set -euo pipefail
 
 VERSION="${FFMPEG_VERSION:-9.1}"
 # Keep in step with scripts/provision-ffmpeg's BUILD default.
-BUILD="${FFMPEG_BUILD:-6}"
+BUILD="${FFMPEG_BUILD:-7}"
 ARTIFACT="$VERSION-$BUILD"
 TARGETS=(aarch64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu)
 
@@ -68,7 +69,11 @@ sha256_of() {
 human() { du -h "$1" | cut -f1; }
 
 # Build-specific changes ship alongside the original LGPL source archives.
-for change in 0001-dxv-texture.patch 0002-notchlc-alpha.patch; do
+patches=(0001-dxv-texture.patch 0002-notchlc-alpha.patch)
+if [[ "$VERSION" == 9.1 ]] && [ "$BUILD" -ge 7 ]; then
+    patches+=(0003-hevc-flush.patch)
+fi
+for change in "${patches[@]}"; do
     [[ -s "$ROOT/scripts/ffmpeg-patches/$change" ]] || {
         echo "Missing $change" >&2
         exit 1

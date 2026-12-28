@@ -153,6 +153,24 @@ fn windows_planes_first_frames_open_gop_edit_list_and_seeks() {
 
 #[test]
 #[ignore = "requires FERMENT_GATE_ADAPTER and an interactive D3D11 session"]
+fn windows_planes_hevc_seek_discards_pending_output() {
+    let reader = Reader::new();
+    // Reordered HEVC pictures in both NV12 and P010.
+    for (name, count) in [("hevc-8.mp4", 12), ("hlg.mp4", 3)] {
+        let mut gpu = hardware(&reader, name).unwrap();
+        let mut cpu = software(name);
+        let frames: Vec<_> = (0..count).map(|_| next(&mut *cpu)).collect();
+        for end in 1..=count {
+            block_on(gpu.seek_sync(frames[0].pts)).unwrap();
+            for expected in &frames[..end] {
+                compare(&reader, &next(&mut *gpu), expected);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires FERMENT_GATE_ADAPTER and an interactive D3D11 session"]
 fn windows_planes_known_p010_codes() {
     let reader = Reader::new();
     let mut gpu = hardware(&reader, "hlg.mp4").unwrap();

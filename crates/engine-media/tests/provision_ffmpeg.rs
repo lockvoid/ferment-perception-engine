@@ -327,11 +327,11 @@ fn the_dependency_predicate_rejects_a_homebrew_built_library() {
 fn desktop_build_has_both_tools_and_all_shared_libraries() {
     let root = repository_root();
     assert_eq!(pinned_version(&root), "9.1");
-    assert_eq!(pinned_build(&root), "6");
+    assert_eq!(pinned_build(&root), "7");
     let dir = provisioned(&root);
     assert_eq!(
         std::fs::read_to_string(dir.join("BUILD")).unwrap().trim(),
-        format!("{}-6", pinned_version(&root))
+        format!("{}-{}", pinned_version(&root), pinned_build(&root))
     );
     for lib in [
         "avcodec",
@@ -650,16 +650,25 @@ fn published_patches_carry_the_build_number() {
         println!("SKIP published_patches…: tar + zstd are needed to stage an artifact");
         return;
     }
+    check_published_patches("6");
+    check_published_patches("7");
+}
+
+fn check_published_patches(number: &str) {
     let root = repository_root();
     let version = pinned_version(&root);
-    let artifact = format!("{version}-{}", pinned_build(&root));
-    let patches = ["0001-dxv-texture.patch", "0002-notchlc-alpha.patch"];
+    let artifact = format!("{version}-{number}");
+    let mut patches = vec!["0001-dxv-texture.patch", "0002-notchlc-alpha.patch"];
+    if number == "7" {
+        patches.push("0003-hevc-flush.patch");
+    }
     let sandbox = sandbox(
         "publish",
         &[
             "ffmpeg-publish",
             "ffmpeg-patches/0001-dxv-texture.patch",
             "ffmpeg-patches/0002-notchlc-alpha.patch",
+            "ffmpeg-patches/0003-hevc-flush.patch",
         ],
     );
     let at = |path: &str| sandbox.0.join(path);
@@ -724,12 +733,18 @@ fn published_patches_carry_the_build_number() {
         }
     }
 
+    // The pinned build also checks that the publisher's default matches.
+    let build = if pinned_build(&root) == number {
+        ""
+    } else {
+        number
+    };
     let publish = |args: &[&str]| {
         let run = bash()
             .arg(at("scripts/ffmpeg-publish"))
             .args(args)
             .env_remove("FFMPEG_VERSION")
-            .env_remove("FFMPEG_BUILD")
+            .env("FFMPEG_BUILD", build)
             .output()
             .expect("scripts/ffmpeg-publish runs");
         let text = String::from_utf8_lossy(&run.stdout).into_owned();

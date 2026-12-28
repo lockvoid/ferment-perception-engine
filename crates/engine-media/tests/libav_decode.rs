@@ -416,6 +416,69 @@ fn a_scaled_request_decodes_in_software_and_lands_on_the_cpu() {
     );
 }
 
+/// Stop partway through draining the two reordered frames in this fixture.
+/// Frame threading can hide stale output in the HEVC decoder's own queue.
+#[test]
+fn hevc_flush_discards_the_rest_of_a_partially_drained_gop() {
+    use ffmpeg_next::{Error, codec, error::EAGAIN, format, frame, threading};
+
+    let mut input = format::input(&fixture_path("hevc-gop4.mp4")).unwrap();
+    let params = input
+        .streams()
+        .best(ffmpeg_next::media::Type::Video)
+        .unwrap()
+        .parameters();
+    let mut context = codec::Context::from_parameters(params).unwrap();
+    context.set_threading(threading::Config::count(1));
+    let mut decoder = context.decoder().video().unwrap();
+    let mut frame = frame::Video::empty();
+    let again = Err(Error::Other { errno: EAGAIN });
+    let mut count = 0;
+    for (_, packet) in input.packets() {
+        decoder.send_packet(&packet).unwrap();
+        loop {
+            let received = decoder.receive_frame(&mut frame);
+            if received == again {
+                break;
+            }
+            received.unwrap();
+            count += 1;
+        }
+    }
+    assert_eq!(count, 10);
+    decoder.send_eof().unwrap();
+    decoder.receive_frame(&mut frame).unwrap();
+    decoder.flush();
+    // A seek cannot produce any picture before we submit new input.
+    assert_eq!(decoder.receive_frame(&mut frame), again);
+}
+
+/// HEVC can queue several pictures at a GOP boundary or at EOF. Interrupt
+/// each prefix before asking for EOF so the next read catches a stale picture
+/// even if its timestamp would pass a monotonicity check.
+#[test]
+fn hevc_seek_discards_pending_output() {
+    use ferment_engine_media::DecodeAcceleration;
+
+    let path = fixture_path("hevc-gop4.mp4");
+    // Exercise libavcodec on macOS too. Native VideoToolbox has its own queue.
+    let options = DecodeOptions {
+        acceleration: DecodeAcceleration::Software,
+        ..Default::default()
+    };
+    let mut decoder = block_on(LibavVideoIo.open_decoder_with(&path, 0, options)).unwrap();
+    let reference = decode_remaining(&mut *decoder);
+    assert_eq!(reference.len(), 12);
+    for count in 1..=reference.len() {
+        block_on(decoder.seek_sync(reference[0].pts)).unwrap();
+        for expected in &reference[..count] {
+            let frame = block_on(decoder.decode_next()).unwrap().unwrap();
+            assert_eq!(frame.pts, expected.pts, "reading prefix of {count}");
+            assert_eq!(rgb_bytes(&frame), rgb_bytes(expected));
+        }
+    }
+}
+
 /// The seek contract: land on the target, and land on the same pixels every
 /// time. Byte equality against a sequential decode is the only assertion that
 /// catches a seek which lands one frame early and returns a picture that is

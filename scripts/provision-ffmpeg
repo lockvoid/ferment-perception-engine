@@ -65,7 +65,8 @@ VERSION="${FFMPEG_VERSION:-9.1}"
 # Build 4 adds AVI for exact CFR recording timestamps, including 60 and
 # 30000/1001 FPS. Build 5 adds NUT and rawvideo. Build 6 ships the full
 # desktop LGPL component set, with each target checked against its manifest.
-BUILD="${FFMPEG_BUILD:-6}"
+# Build 7 also discards queued HEVC pictures on seek.
+BUILD="${FFMPEG_BUILD:-7}"
 ARTIFACT="$VERSION-$BUILD"
 
 CDN_BASE="https://public.lockvoid.com/ferment/studio/vendor/ffmpeg"
@@ -647,7 +648,11 @@ build() {
     SCRATCH="$(mktemp -d "$ROOT/tmp/ffmpeg-build.XXXXXXXX")"
     source="$SCRATCH/source"
     prepare_source "$source"
-    for change in 0001-dxv-texture.patch 0002-notchlc-alpha.patch; do
+    local patches=(0001-dxv-texture.patch 0002-notchlc-alpha.patch)
+    if [[ "$VERSION" == 9.1 ]] && [ "$BUILD" -ge 7 ]; then
+        patches+=(0003-hevc-flush.patch)
+    fi
+    for change in "${patches[@]}"; do
         echo "provision-ffmpeg: applying $change"
         patch -d "$source" -p1 -F0 -f < "$ROOT/scripts/ffmpeg-patches/$change"
     done

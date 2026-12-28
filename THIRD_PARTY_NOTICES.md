@@ -9,15 +9,19 @@
 
 The library uses a dynamically linked LGPL build of FFmpeg. The provisioner records the upstream source and build inputs. Model weights and external test vectors have their own terms and are obtained separately. [FFmpeg license](https://ffmpeg.org/legal.html) · [Provisioning recipe](scripts/provision-ffmpeg)
 
-## FFmpeg 9.1, build 6
+## FFmpeg 9.1, build 7
 
 [FFmpeg](https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz) uses LGPL-2.1-or-later.
-The build applies two patches under the same license.
-[DXV texture access](scripts/ffmpeg-patches/0001-dxv-texture.patch) exposes
-the compressed blocks from the decoder. [NotchLC alpha and chroma
-fixes](scripts/ffmpeg-patches/0002-notchlc-alpha.patch) backport FFmpeg
-changes by Joss Gray and Daniel Brodie. Both patches accompany the source
-archive.
+The build applies three patches under the same license.
+
+- [DXV texture access](scripts/ffmpeg-patches/0001-dxv-texture.patch) exposes
+  the compressed blocks from the decoder (Ferment Perception Engine, 26 December 2026).
+- [NotchLC alpha and chroma fixes](scripts/ffmpeg-patches/0002-notchlc-alpha.patch)
+  backport changes by Joss Gray (12 and 24 July 2026) and Daniel Brodie (21 October 2026).
+- [HEVC flush fix](scripts/ffmpeg-patches/0003-hevc-flush.patch) discards pending
+  pictures on seek. On 28 December 2026 we backported
+  [FFmpeg commit 2df6dab386](https://github.com/FFmpeg/FFmpeg/commit/2df6dab38614c2895367d0ad682edf71bbd64dbe)
+  by Ronald S. Bultje (4 December 2026).
 
 This software is based in part on the work of the Independent JPEG Group.
 FFmpeg's `jfdctfst.c`, `jfdctint_template.c` and `jrevdct.c` are modified
@@ -57,13 +61,14 @@ libraries. The [source manifest](scripts/ffmpeg-sources.txt) pins the archives
 and their SHA-256 digests. The distribution includes the original notices of
 FFmpeg and the libraries in the source manifest in `licenses/`.
 
-The source archives for FFmpeg, LAME and FriBidi and both FFmpeg patches
+The source archives for FFmpeg, LAME and FriBidi and all three FFmpeg patches
 accompany the release packages at
 `https://public.lockvoid.com/ferment/studio/vendor/ffmpeg/<version>/`, which is
 <https://public.lockvoid.com/ferment/studio/vendor/ffmpeg/9.1/> for this
 release. The patches are published there as
-`ffmpeg-9.1-6-0001-dxv-texture.patch` and
-`ffmpeg-9.1-6-0002-notchlc-alpha.patch`. The build recipe is
+`ffmpeg-9.1-7-0001-dxv-texture.patch`,
+`ffmpeg-9.1-7-0002-notchlc-alpha.patch` and
+`ffmpeg-9.1-7-0003-hevc-flush.patch`. The build recipe is
 `scripts/provision-ffmpeg` with `scripts/ffmpeg-build`,
 `scripts/ffmpeg-libraries`, `scripts/ffmpeg-sources.txt` and
 `scripts/ffmpeg-patches/` of this repository at the commit that produced the
