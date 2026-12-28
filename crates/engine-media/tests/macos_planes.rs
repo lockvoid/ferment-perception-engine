@@ -301,3 +301,65 @@ fn direct_hardware_decode_rejects_interlaced_streams() {
         Err(VideoError::BackendUnavailable(_))
     ));
 }
+
+#[test]
+fn preview_planes_allow_a_resolution_hint_across_a_seek() {
+    for (name, side) in [
+        ("proxy.mov", 128),
+        ("proxy.mov", 129),
+        ("proxy.mov", 67),
+        ("hlg.mp4", 128),
+        ("ref16.mp4", 128),
+    ] {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/gpu")
+            .join(name);
+        check_preview_planes(&file, (256, 256), (side, side));
+    }
+}
+
+#[test]
+#[ignore = "FERMENT_GATE_CLIPS with 3840x2160, 10-bit HLG prores-4k.mov and hevc-4k.mov"]
+fn uhd_preview_surfaces_match_the_frame_across_a_seek() {
+    let root = PathBuf::from(std::env::var_os("FERMENT_GATE_CLIPS").unwrap());
+    for name in ["prores-4k.mov", "hevc-4k.mov"] {
+        for minimum in [(1920, 1080), (960, 540), (544, 306), (272, 153)] {
+            check_preview_planes(&root.join(name), (3840, 2160), minimum);
+        }
+    }
+}
+
+fn check_preview_planes(file: &std::path::Path, source: (u32, u32), minimum: (u32, u32)) {
+    let mut decoder = block_on(LibavVideoIo.open_decoder_with(
+        file,
+        0,
+        DecodeOptions {
+            output: DecodeOutput::GpuPlanes,
+            output_size: Some(minimum),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let first = block_on(decoder.decode_next()).unwrap().unwrap();
+    block_on(decoder.seek(first.pts)).unwrap();
+    let again = block_on(decoder.decode_next()).unwrap().unwrap();
+    let extent = (first.width, first.height);
+    eprintln!(
+        "{:?} requested {minimum:?}, delivered {extent:?}",
+        file.file_name().unwrap()
+    );
+    assert_eq!(first.pts, again.pts);
+    assert_eq!(extent, (again.width, again.height));
+    assert_eq!(first.color, again.color);
+    assert!((minimum.0..=source.0).contains(&first.width));
+    assert!((minimum.1..=source.1).contains(&first.height));
+    assert_eq!(first.width * source.1, first.height * source.0);
+    for picture in [first, again] {
+        let FrameBuffer::MacOS(pixel) = &picture.buffer else {
+            panic!("a resolution hint must not select a CPU decoder")
+        };
+        let buffer = pixel.as_cv_pixel_buffer();
+        assert_eq!(CVPixelBufferGetWidthOfPlane(buffer, 0), extent.0 as usize);
+        assert_eq!(CVPixelBufferGetHeightOfPlane(buffer, 0), extent.1 as usize);
+    }
+}

@@ -6,7 +6,7 @@
 //!   the previous sync sample and the decoded leading pictures are discarded.
 //! * end of stream drains the decoder, so the last frames of a GOP are
 //!   delivered rather than lost with the file handle.
-//! * `DecodeOptions::output_size` delivers that exact size in BGRA.
+//! * `DecodeOptions::output_size` is exact for BGRA and a hint for GPU planes.
 
 use std::path::Path;
 
@@ -54,6 +54,9 @@ impl LibavVideoIo {
             let adapter = options.adapter.ok_or_else(|| {
                 VideoError::InvalidData("D3D11 decode requires an adapter LUID".into())
             })?;
+            // FFmpeg owns the AV_PIX_FMT_D3D11 decoder and exposes no hook
+            // to enable downsampling before the first picture. Keep native
+            // planes so the renderer can scale during conversion to linear RGB.
             return super::d3d11::open(input, stream_index, adapter);
         }
         let hap = input.stream(stream_index as usize).is_some_and(|stream| {

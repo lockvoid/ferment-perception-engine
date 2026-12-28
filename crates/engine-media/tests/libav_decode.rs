@@ -314,16 +314,35 @@ fn gpu_planes_hold_the_stream_s_own_codes_in_an_uncompressed_bi_planar_layout() 
             "{path:?} {options:?}"
         );
     }
-    assert!(matches!(
-        open(
-            &path,
-            DecodeOptions {
-                output_size: Some((64, 48)),
-                ..planes
-            }
-        ),
-        Err(VideoError::InvalidData(_))
-    ));
+    let mut hinted = open(
+        &path,
+        DecodeOptions {
+            output_size: Some((64, 48)),
+            ..planes
+        },
+    )
+    .unwrap();
+    let preview = block_on(hinted.decode_next()).unwrap().unwrap();
+    assert!(preview.width >= 64 && preview.height >= 48);
+    assert_eq!(preview.color, frame.color);
+    assert!(matches!(preview.buffer, FrameBuffer::MacOS(_)));
+    for (output, size) in [
+        (DecodeOutput::GpuPlanes, (0, 48)),
+        (DecodeOutput::CpuPlanes, (64, 48)),
+        (DecodeOutput::Blocks, (64, 48)),
+    ] {
+        assert!(matches!(
+            open(
+                &path,
+                DecodeOptions {
+                    output,
+                    output_size: Some(size),
+                    ..planes
+                }
+            ),
+            Err(VideoError::InvalidData(_))
+        ));
+    }
 }
 
 /// Twelve frames, not eleven. The twelfth only comes out if the decoder is

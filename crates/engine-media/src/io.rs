@@ -145,7 +145,8 @@ pub enum DecodeOutput {
     /// `420v`/`420f` for eight bits, `x420`/`xf20` deeper, `x422`/`xf22` for
     /// 4:2:2 ProRes — which VideoToolbox decodes into. On Windows a
     /// D3D11VA decode yields shared Y and UV textures. The colour is the
-    /// stream's, HDR included, unconverted. No resize. Where no such decoder
+    /// stream's, HDR included, unconverted. A smaller output is optional
+    /// when requested via `output_size`. Where no such decoder
     /// takes the stream (another platform or codec, ProRes 4444 with its
     /// alpha), opening reports `BackendUnavailable` and the caller
     /// must choose how to handle that refusal. This output never falls
@@ -172,7 +173,10 @@ pub struct DecodeOptions {
     /// Required for GPU planes on Windows. The decoder and the renderer
     /// must share resources on the very same adapter.
     pub adapter: Option<AdapterLuid>,
-    /// None preserves the source extent; Some requests an exact resize.
+    /// None preserves the source extent. For GpuPlanes this is a minimum
+    /// coded size hint, before display rotation. A decoder can return larger
+    /// planes, up to the full source. Read the size from the delivered frame.
+    /// Other outputs supporting a resize request an exact size.
     /// This does not choose CPU output or software decoding.
     pub output_size: Option<(u32, u32)>,
     pub acceleration: DecodeAcceleration,
@@ -199,13 +203,11 @@ impl DecodeOptions {
                 "Invalid decoder output size".into(),
             ));
         }
-        if matches!(
-            self.output,
-            DecodeOutput::GpuPlanes | DecodeOutput::CpuPlanes | DecodeOutput::Blocks
-        ) && self.output_size.is_some()
+        if matches!(self.output, DecodeOutput::CpuPlanes | DecodeOutput::Blocks)
+            && self.output_size.is_some()
         {
             return Err(VideoError::InvalidData(
-                "Planes and blocks keep the source extent; the GPU scales them".into(),
+                "CPU planes and blocks keep the source extent; the GPU scales them".into(),
             ));
         }
         #[cfg(windows)]

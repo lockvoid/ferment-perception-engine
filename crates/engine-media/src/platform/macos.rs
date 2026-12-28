@@ -299,9 +299,12 @@ impl VideoToolboxDecoder {
         // SAFETY: this packet reader retains the stream's codec parameters.
         let raw = unsafe { &*parameters.as_ptr() };
         let destination = match (options.output, options.output_size) {
-            (crate::DecodeOutput::GpuPlanes, _) => {
-                Destination::Planes(decompression::planes_format(&stream, raw)?)
-            }
+            (crate::DecodeOutput::GpuPlanes, hint) => Destination::Planes {
+                format: decompression::planes_format(&stream, raw)?,
+                minimum: hint.filter(|&(w, h)| {
+                    i64::from(w) < i64::from(raw.width) && i64::from(h) < i64::from(raw.height)
+                }),
+            },
             (_, Some((width, height))) => Destination::Bgra { width, height },
             (_, None) => Destination::Native,
         };
@@ -409,7 +412,7 @@ impl VideoToolboxDecoder {
             self.seek_target = None;
             self.seek_access_start = None;
             self.seek_retry_before = None;
-            if let Destination::Planes(format) = self.destination {
+            if let Destination::Planes { format, .. } = self.destination {
                 let written = CVPixelBufferGetPixelFormatType(output.buffer.as_cv_pixel_buffer());
                 if written != format {
                     return Err(VideoError::InvalidData(format!(
@@ -1056,10 +1059,10 @@ fn make_decompression_session(
         Destination::Bgra { width, height } => {
             Some(destination_image_buffer_attributes(width, height)?)
         }
-        Destination::Planes(format) => Some(gpu_planes_attributes(format)?),
+        Destination::Planes { format, .. } => Some(gpu_planes_attributes(format)?),
     };
     let mut raw_session = ptr::null_mut();
-    let required = matches!(destination, Destination::Planes(_));
+    let required = matches!(destination, Destination::Planes { .. });
     // SAFETY: the VideoToolbox specification keys are immortal CFStrings.
     let policy = unsafe {
         if required {
@@ -1110,6 +1113,13 @@ fn make_decompression_session(
         unsafe { session.invalidate() };
         return Err(error);
     }
+    if let Destination::Planes {
+        minimum: Some(size),
+        ..
+    } = destination
+    {
+        decompression::request_reduced_resolution(&session, size);
+    }
     Ok(session)
 }
 
@@ -1120,9 +1130,12 @@ enum Destination {
     Native,
     /// 32BGRA of exactly this size, for a CPU read.
     Bgra { width: u32, height: u32 },
-    /// Metal-compatible bi-planar Y'CbCr of this pixel format at the source
-    /// size, for a GPU that reads the planes in place.
-    Planes(u32),
+    /// Metal-compatible bi-planar Y'CbCr. The session can ignore the
+    /// minimum when this codec or its GPU pixel format cannot decode small.
+    Planes {
+        format: u32,
+        minimum: Option<(u32, u32)>,
+    },
 }
 
 /// Destination attributes for GPU planes: `format`, IOSurface-backed and

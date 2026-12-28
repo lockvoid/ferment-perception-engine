@@ -25,6 +25,35 @@ use objc2_video_toolbox::{
 
 use crate::{Codec, ColorRange, ProResProfile, Result, StreamInfo, VideoError};
 
+/// Set this before submitting packets, including after a seek. Unlike
+/// pixel-buffer output dimensions, this asks the decoder to do less work.
+/// A rejected hint leaves the same hardware session at its native extent.
+pub(super) fn request_reduced_resolution(session: &VTDecompressionSession, size: (u32, u32)) {
+    use objc2_core_foundation::CFNumber;
+    use objc2_video_toolbox::{
+        VTSessionSetProperty, kVTDecompressionPropertyKey_ReducedResolutionDecode,
+        kVTDecompressionResolutionKey_Height, kVTDecompressionResolutionKey_Width,
+    };
+    let width = CFNumber::new_i64(i64::from(size.0));
+    let height = CFNumber::new_i64(i64::from(size.1));
+    // SAFETY: the session is live, the keys are immutable framework
+    // constants and the dictionary and its values outlive the call.
+    unsafe {
+        let request = CFDictionary::<CFString, CFNumber>::from_slices(
+            &[
+                kVTDecompressionResolutionKey_Width,
+                kVTDecompressionResolutionKey_Height,
+            ],
+            &[width.as_ref(), height.as_ref()],
+        );
+        let _ = VTSessionSetProperty(
+            session,
+            kVTDecompressionPropertyKey_ReducedResolutionDecode,
+            Some(request.as_ref()),
+        );
+    }
+}
+
 pub(super) fn check_hardware(codec: &Codec) -> Result<()> {
     let name = match codec {
         Codec::H264 => "h264",

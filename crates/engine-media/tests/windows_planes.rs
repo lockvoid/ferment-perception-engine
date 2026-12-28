@@ -111,6 +111,34 @@ fn compare(reader: &Reader, got: &VideoFrame, expected: &VideoFrame) {
     }
 }
 
+#[test]
+#[ignore = "requires FERMENT_GATE_ADAPTER and an interactive D3D11 session"]
+fn windows_planes_preview_hint_preserves_native_codes_and_seek() {
+    let reader = Reader::new();
+    for (name, count) in [("ref16.mp4", 24), ("hevc-8.mp4", 12), ("hlg.mp4", 3)] {
+        let mut cpu = software(name);
+        let frames: Vec<_> = (0..count).map(|_| next(&mut *cpu)).collect();
+        let mut gpu = open(
+            name,
+            DecodeOptions {
+                adapter: Some(reader.adapter),
+                output: DecodeOutput::GpuPlanes,
+                output_size: Some((128, 128)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for index in [count - 1, 0, 1] {
+            let expected = &frames[index];
+            block_on(gpu.seek(expected.pts)).unwrap();
+            let frame = next(&mut *gpu);
+            // A minimum size hint may still yield full-size D3D11 planes.
+            // Check both shared textures, colour metadata, extent and PTS.
+            compare(&reader, &frame, expected);
+        }
+    }
+}
+
 fn exercise(reader: &Reader, name: &str, count: usize) {
     println!("{name}");
     let mut gpu = hardware(reader, name).unwrap();
