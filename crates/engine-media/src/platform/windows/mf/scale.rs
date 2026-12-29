@@ -2,7 +2,7 @@
 //! texture. The only staging copy is for an explicitly requested thumbnail.
 use super::{MfResult as Result, unavailable};
 use crate::{
-    ColorInfo, CpuFrame, D3d11Picture, VideoError,
+    ColorInfo, ColorRange, CpuFrame, D3d11Picture, VideoError,
     platform::windows::gpu::{Device, DeviceBound, Pair, shader},
 };
 use crate::{
@@ -28,6 +28,13 @@ pub(crate) struct PlaneScaler {
 
 const HLSL: &[u8] = include_bytes!("scale.hlsl");
 
+#[derive(Clone, Copy)]
+enum Operation {
+    Copy,
+    Scale,
+    Promote(ColorRange),
+}
+
 impl PlaneScaler {
     pub(crate) fn new(dev: &ID3D11Device5) -> crate::Result<Self> {
         Self::build(dev).map_err(unavailable)
@@ -41,7 +48,7 @@ impl PlaneScaler {
             dev.CreatePixelShader(&shader(HLSL, s!("ps"), s!("ps_5_0"))?, None, Some(&mut ps))?;
             dev.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: 16,
+                    ByteWidth: 32,
                     BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
                     ..Default::default()
                 },
@@ -60,19 +67,23 @@ impl PlaneScaler {
         &self,
         input: &D3d11Picture,
         extent: (u32, u32),
+        promote: Option<ColorRange>,
     ) -> crate::Result<ID3D11Texture2D> {
         let pair = input.0.pair();
         let device = &input.0.dev;
-        if (pair.key.0, pair.key.1) == extent {
-            return self.merge(pair, device);
-        }
-        self.draw(pair, device, extent, false).map_err(unavailable)
+        let operation = match promote {
+            Some(range) => Operation::Promote(range),
+            None if (pair.key.0, pair.key.1) == extent => Operation::Copy,
+            None => Operation::Scale,
+        };
+        self.draw(pair, device, extent, operation)
+            .map_err(unavailable)
     }
 
     /// Merge an exact-size pair with integer views. The renderer must wait
     /// for the D3D11 read to complete before drawing into these planes again.
     pub(crate) fn merge(&self, pair: &Pair, dev: &Device) -> crate::Result<ID3D11Texture2D> {
-        self.draw(pair, dev, (pair.key.0, pair.key.1), true)
+        self.draw(pair, dev, (pair.key.0, pair.key.1), Operation::Copy)
             .map_err(unavailable)
     }
 
@@ -81,13 +92,15 @@ impl PlaneScaler {
         pair: &Pair,
         dev: &Device,
         (w, h): (u32, u32),
-        exact: bool,
+        operation: Operation,
     ) -> Result<ID3D11Texture2D> {
         dev.check()?;
+        let exact = matches!(operation, Operation::Copy);
         if (exact && (w | h) & 1 != 0) || w == 0 || h == 0 {
             return Err("NV12/P010 destination must have positive even dimensions".into());
         }
         let wide = pair.key.2;
+        let output_wide = wide || matches!(operation, Operation::Promote(_));
         let mut target = None;
         let mut views = [None, None];
         let mut outputs = [None, None];
@@ -100,7 +113,7 @@ impl PlaneScaler {
                     Height: h.next_multiple_of(2),
                     MipLevels: 1,
                     ArraySize: 1,
-                    Format: if wide {
+                    Format: if output_wide {
                         DXGI_FORMAT_P010
                     } else {
                         DXGI_FORMAT_NV12
@@ -118,11 +131,17 @@ impl PlaneScaler {
         }
         let target = target.ok_or("missing scaler target")?;
         for (i, p) in pair.planes.iter().enumerate() {
-            let (src, dst) = match (wide, i) {
-                (true, 0) => (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UINT),
-                (true, _) => (DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_UINT),
-                (false, 0) => (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UINT),
-                (false, _) => (DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UINT),
+            let src = match (wide, i) {
+                (true, 0) => DXGI_FORMAT_R16_UNORM,
+                (true, _) => DXGI_FORMAT_R16G16_UNORM,
+                (false, 0) => DXGI_FORMAT_R8_UNORM,
+                (false, _) => DXGI_FORMAT_R8G8_UNORM,
+            };
+            let dst = match (output_wide, i) {
+                (true, 0) => DXGI_FORMAT_R16_UINT,
+                (true, _) => DXGI_FORMAT_R16G16_UINT,
+                (false, 0) => DXGI_FORMAT_R8_UINT,
+                (false, _) => DXGI_FORMAT_R8G8_UINT,
             };
             let srv = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: if exact { dst } else { src },
@@ -166,12 +185,26 @@ impl PlaneScaler {
             for i in 0..2 {
                 let (width, height) = (w.div_ceil(1 << i) as f32, h.div_ceil(1 << i) as f32);
                 if !exact {
-                    let levels: f32 = if wide { 65535.0 / 64.0 } else { 255.0 };
+                    // Limited codes scale by four (16..235 -> 64..940).
+                    // Full range spans 0..1023 with chroma neutral at 512.
+                    let (levels, bias): (f32, f32) = match operation {
+                        Operation::Promote(ColorRange::Full) if i == 1 => {
+                            (1023., 512. - 128. * 1023. / 255.)
+                        }
+                        Operation::Promote(ColorRange::Full) => (1023., 0.),
+                        Operation::Promote(_) => (255. * 4., 0.),
+                        _ if wide => (65535. / 64., 0.),
+                        _ => (255., 0.),
+                    };
                     let params = [
                         width.to_bits(),
                         height.to_bits(),
                         levels.to_bits(),
-                        if wide { 6 } else { 0 },
+                        if output_wide { 6 } else { 0 },
+                        bias.to_bits(),
+                        0,
+                        0,
+                        0,
                     ];
                     c.UpdateSubresource(&self.params, 0, None, params.as_ptr().cast(), 0, 0);
                 }
@@ -226,7 +259,7 @@ fn reduced(input: &D3d11Picture, (w, h): (u32, u32)) -> crate::Result<YcbcrFrame
     let dev = &input.0.dev;
     // The device lock has no timeout. Never enter it on a dead device.
     dev.check()?;
-    let surface = DeviceBound::new(dev.scaler()?.pack(input, (w, h))?, Some(dev.clone()));
+    let surface = DeviceBound::new(dev.scaler()?.pack(input, (w, h), None)?, Some(dev.clone()));
     download(dev, &surface, w, h).map_err(unavailable)
 }
 

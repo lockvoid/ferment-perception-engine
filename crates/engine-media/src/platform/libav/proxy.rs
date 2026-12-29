@@ -213,11 +213,6 @@ async fn write(
     let (width, height) = plan
         .codec
         .extent(source_width, source_height, plan.short_edge);
-    let output_color = if plan.codec.is_hap() {
-        ColorInfo::default()
-    } else {
-        stream.color
-    };
     let time_base = stream.time_base;
     let start = stream
         .start_time
@@ -228,7 +223,6 @@ async fn write(
         .filter(|ticks| *ticks > 0);
 
     let colors = parameters_color(&input, stream_index)?;
-    let deep = stream.color.bits_per_channel.unwrap_or(8) > 8;
     #[cfg(windows)]
     if plan.codec == ProxyCodec::Hevc {
         let adapter = _adapter.ok_or_else(|| {
@@ -236,6 +230,8 @@ async fn write(
         })?;
         return d3d::write(input, &stream, output, plan, adapter, thumbs, progress).await;
     }
+    let output_color = plan.codec.output_color(stream.color);
+    let deep = output_color.bits_per_channel == Some(10);
     let (encoder_name, options) = plan.codec.encoder(deep)?;
     let codec = ffmpeg_next::encoder::find_by_name(encoder_name)
         .ok_or_else(|| VideoError::BackendUnavailable(format!("missing {encoder_name}")))?;

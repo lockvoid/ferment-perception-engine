@@ -11,6 +11,7 @@ pub(super) struct Plan {
     bitrate: u32,
     hdr: bool,
     hlg: bool,
+    full_range: bool,
     pub h264: bool,
     pub vui: super::vui::Vui,
     pub gop: u32,
@@ -68,6 +69,7 @@ impl Plan {
             bitrate,
             hdr,
             hlg,
+            full_range: color.range == crate::ColorRange::Full,
             h264,
             vui: super::vui::Vui {
                 h264,
@@ -158,7 +160,14 @@ impl Plan {
                     MFVideoTransferMatrix_BT709.0
                 } as u32,
             ),
-            (MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
+            (
+                MF_MT_VIDEO_NOMINAL_RANGE,
+                if self.full_range {
+                    MFNominalRange_0_255.0
+                } else {
+                    MFNominalRange_16_235.0
+                } as u32,
+            ),
         ]
     }
     pub(super) fn media_type(self, api: &Runtime, output: bool) -> Result<IMFMediaType> {

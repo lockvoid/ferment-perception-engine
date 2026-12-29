@@ -1,4 +1,6 @@
-use super::{Codec, DecodeAcceleration, Dictionary, Pixel, ProResProfile, Result, VideoError};
+use super::{
+    Codec, ColorInfo, DecodeAcceleration, Dictionary, Pixel, ProResProfile, Result, VideoError,
+};
 
 /// The requested encoding route. HEVC uses a hardware encoder; H.264 is
 /// reserved for the system's software encoder.
@@ -68,6 +70,26 @@ impl ProxyPlan {
 }
 
 impl ProxyCodec {
+    // The source describes decoder planes. Choose the encoder layout and
+    // track depth together, including for HDR with missing depth metadata.
+    pub(super) fn output_color(self, source: ColorInfo) -> ColorInfo {
+        let bits = match self {
+            Self::HapAlpha | Self::HapQ => return ColorInfo::default(),
+            Self::ProRes => 10,
+            Self::Hevc
+                if crate::hdr::is_hdr(source.transfer)
+                    || source.bits_per_channel.is_some_and(|n| n > 8) =>
+            {
+                10
+            }
+            Self::Hevc | Self::H264 => 8,
+        };
+        ColorInfo {
+            bits_per_channel: Some(bits),
+            ..source
+        }
+    }
+
     pub(super) fn is_hap(self) -> bool {
         matches!(self, Self::HapAlpha | Self::HapQ)
     }
@@ -176,5 +198,54 @@ pub(super) fn configuration(
             Vec::new()
         }
     };
+    // FFmpeg 9.1 builds VideoToolbox's global SPS from a video-range
+    // pool sample even when the actual CVPixelBuffers are full range.
+    // Correct only that flag, once, before muxing (FFmpeg 900292f).
+    #[cfg(target_os = "macos")]
+    let header = if codec == ProxyCodec::Hevc
+        && encoder.format() == Pixel::VIDEOTOOLBOX
+        && encoder.color_range() == ffmpeg_next::color::Range::JPEG
+    {
+        super::super::vui::stamp_sps(&header, false, [1, -1, -1, -1])
+            .map_err(|e| VideoError::InvalidData(format!("HEVC proxy header: {e}")))?
+    } else {
+        header
+    };
     crate::DecoderConfiguration::from_codec_private(codec.video_codec(), header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ColorRange, TransferCharacteristic::*};
+
+    #[test]
+    fn proxy_output_depth_follows_transfer_and_codec_without_retagging() {
+        for transfer in [Hlg, Pq, Bt709] {
+            for bits_per_channel in [None, Some(8), Some(10), Some(12)] {
+                for range in [ColorRange::Full, ColorRange::Limited] {
+                    let source = ColorInfo {
+                        transfer,
+                        bits_per_channel,
+                        range,
+                        ..Default::default()
+                    };
+                    let main10 = transfer != Bt709 || bits_per_channel.unwrap_or(8) > 8;
+                    for (codec, bits) in [
+                        (ProxyCodec::Hevc, if main10 { 10 } else { 8 }),
+                        (ProxyCodec::H264, 8),
+                        (ProxyCodec::ProRes, 10),
+                    ] {
+                        assert_eq!(
+                            codec.output_color(source),
+                            ColorInfo {
+                                bits_per_channel: Some(bits),
+                                ..source
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

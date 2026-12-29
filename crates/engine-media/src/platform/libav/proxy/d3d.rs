@@ -5,9 +5,9 @@ use super::{
     software_frames, thumb_extent, thumbnail,
 };
 use crate::{
-    AdapterLuid, Codec, DecodeAcceleration, DecodeOptions, DecodeOutput, EncoderSettings,
-    FrameBuffer, MediaTime, MuxFormat, MuxSession, MuxSettings, MuxTrackId, Muxer, Result,
-    StreamInfo, TimeBase, VideoError, VideoMuxTrack,
+    AdapterLuid, Codec, ColorInfo, DecodeAcceleration, DecodeOptions, DecodeOutput,
+    EncoderSettings, FrameBuffer, MediaTime, MuxFormat, MuxSession, MuxSettings, MuxTrackId, Muxer,
+    Result, StreamInfo, TimeBase, VideoError, VideoMuxTrack,
     platform::{
         libav::{LibavMuxer, LibavVideoIo},
         windows::{gpu::Device, mf},
@@ -52,9 +52,8 @@ pub(super) async fn write(
         colors.2 as i32,
         colors.3 as i32,
     ];
-    let mut color = stream.color;
-    let deep = color.bits_per_channel.unwrap_or(8) > 8;
-    color.bits_per_channel = Some(if deep { 10 } else { 8 });
+    let color = plan.codec.output_color(stream.color);
+    let deep = color.bits_per_channel == Some(10);
     let clock = stream.time_base;
     let fps = stream
         .frame_rate
@@ -78,7 +77,7 @@ pub(super) async fn write(
         stream,
         extent,
         encoder,
-        deep,
+        color,
         session: LibavMuxer.open(
             output,
             MuxSettings {
@@ -142,7 +141,12 @@ pub(super) async fn write(
                         "D3D11 proxy lost hardware decoder".into(),
                     ));
                 };
-                if !Arc::ptr_eq(&dev, &picture.0.dev) || picture.0.pair().key.2 != deep {
+                let source_wide = picture.bit_depth() > 8;
+                // Never mask precision lost in the decoder by promoting
+                // an unexpected NV12 surface back to P010.
+                let lost_depth =
+                    !source_wide && stream.color.bits_per_channel.is_some_and(|b| b > 8);
+                if !Arc::ptr_eq(&dev, &picture.0.dev) || lost_depth || (source_wide && !deep) {
                     return Err(VideoError::BackendUnavailable(
                         "proxy device or depth changed".into(),
                     ));
@@ -158,9 +162,10 @@ pub(super) async fn write(
                 {
                     let size =
                         super::reduced_thumb_extent((picture.width(), picture.height()), t.extent);
-                    t.emit(at, mf::thumbnail(&picture, size, t.color)?)?;
+                    t.emit(at, mf::thumbnail(&picture, size, frame.color)?)?;
                 }
-                let surface = dev.scaler()?.pack(&picture, extent)?;
+                let promote = (deep && !source_wide).then_some(color.range);
+                let surface = dev.scaler()?.pack(&picture, extent, promote)?;
                 drop(picture);
                 pass.push(surface, pts, duration).await?;
                 advance(pts.value)?;
@@ -215,7 +220,7 @@ struct Pass<'a> {
     stream: &'a StreamInfo,
     extent: (u32, u32),
     encoder: mf::Encoder,
-    deep: bool,
+    color: ColorInfo,
     session: Box<dyn MuxSession>,
     track: Option<(MuxTrackId, Validator)>,
     count: u64,
@@ -243,14 +248,15 @@ impl Pass<'_> {
                         .configuration()
                         .ok_or_else(|| VideoError::InvalidData("missing HEVC proxy header".into()))?
                         .clone();
-                    let validator = Validator::new(&configuration, self.deep)?;
+                    let validator =
+                        Validator::new(&configuration, self.color.bits_per_channel == Some(10))?;
                     let track = self.session.add_video_track(VideoMuxTrack {
                         display_matrix: self.stream.display_matrix,
                         configuration,
                         width: self.extent.0,
                         height: self.extent.1,
                         time_base: self.stream.time_base,
-                        color: self.stream.color,
+                        color: self.color,
                         duration: None,
                     })?;
                     self.track.insert((track, validator))

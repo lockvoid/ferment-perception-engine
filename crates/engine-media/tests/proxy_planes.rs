@@ -127,7 +127,13 @@ fn verify(name: &str, codec: ProxyCodec, acceleration: DecodeAcceleration, expec
         assert_eq!(config[0], 1);
         assert_eq!(
             config[1] & 31,
-            if original.color.bits_per_channel.unwrap_or(8) > 8 {
+            if original.color.bits_per_channel.unwrap_or(8) > 8
+                || matches!(
+                    original.color.transfer,
+                    ferment_engine_media::TransferCharacteristic::Hlg
+                        | ferment_engine_media::TransferCharacteristic::Pq
+                )
+            {
                 2
             } else {
                 1

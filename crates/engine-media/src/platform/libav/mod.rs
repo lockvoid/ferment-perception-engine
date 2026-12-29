@@ -35,6 +35,9 @@ mod policy;
 mod probe;
 mod proxy;
 mod remux_audio;
+// The two desktop encoders can omit or misreport VUI tags.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod vui;
 
 pub use audio::LibavAudioIo;
 pub use decode::LibavVideoIo;

@@ -50,7 +50,9 @@ impl Validator {
     fn profile(&self, byte: Option<u8>) -> Result<()> {
         let profile = byte.map(|value| value & 31);
         if profile != Some(self.hevc_profile) {
-            return Err(VideoError::BackendUnavailable(format!(
+            // The first SPS may arrive after several submissions. A wrong
+            // profile still rules out this encoder, even at that point.
+            return Err(VideoError::UnsupportedCodec(format!(
                 "HEVC proxy requires general_profile_idc {}, got {profile:?}",
                 self.hevc_profile
             )));
@@ -123,13 +125,15 @@ mod tests {
             .unwrap()
         };
         assert!(Validator::new(&description(4), true).is_err());
-        assert!(Validator::new(&description(1), true).is_err());
+        assert!(matches!(
+            Validator::new(&description(1), true),
+            Err(VideoError::UnsupportedCodec(_))
+        ));
         let check = Validator::new(&description(2), true).unwrap();
-        assert!(
-            check
-                .packet(&[0, 0, 1, 66, 1, 1, 4, 0, 0, 1, 38, 1], true)
-                .is_err()
-        );
+        assert!(matches!(
+            check.packet(&[0, 0, 1, 66, 1, 1, 4, 0, 0, 1, 38, 1], true),
+            Err(VideoError::UnsupportedCodec(_))
+        ));
         assert!(check.packet(&[0, 0, 1, 2, 1], true).is_err());
         assert!(check.packet(&[0, 0, 1, 40, 1], false).is_err());
         check.packet(&[0, 0, 1, 40, 1], true).unwrap();

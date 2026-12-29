@@ -56,10 +56,10 @@ fn input(path: &Path) -> Box<dyn MediaInput> {
     Box::new(FixtureBytes(Cursor::new(std::fs::read(path).unwrap())))
 }
 
-/// 2 s of 640×360 HLG at 30 fps in 10-bit HEVC: one-second GOPs with
+/// 2 s of 640×360 HLG at 30 fps in HEVC: one-second GOPs with
 /// B-frames, the shape of a phone clip. A stream-copy remux then gives it a
 /// 90° display matrix over the same coded pictures.
-fn long_gop_hlg(root: &Path) -> PathBuf {
+fn long_gop_hlg(root: &Path, pixel_format: &str, full: bool) -> PathBuf {
     let coded = root.join("coded.mov");
     let path = root.join("source.mov");
     let ffmpeg = |args: &[&str]| {
@@ -81,9 +81,12 @@ fn long_gop_hlg(root: &Path) -> PathBuf {
         "-c:v",
         "libx265",
         "-x265-params",
-        "log-level=error:keyint=30:min-keyint=30:bframes=3:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited",
+        &format!(
+            "log-level=error:keyint=30:min-keyint=30:bframes=3:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range={}",
+            if full { "full" } else { "limited" }
+        ),
         "-pix_fmt",
-        "yuv420p10le",
+        pixel_format,
         "-color_primaries",
         "bt2020",
         "-color_trc",
@@ -91,7 +94,7 @@ fn long_gop_hlg(root: &Path) -> PathBuf {
         "-colorspace",
         "bt2020nc",
         "-color_range",
-        "tv",
+        if full { "pc" } else { "tv" },
         coded.to_str().unwrap(),
     ]);
     ffmpeg(&[
@@ -129,7 +132,7 @@ fn timestamps(path: &Path) -> Vec<f64> {
 #[test]
 fn a_long_gop_hlg_clip_becomes_an_intra_prores_proxy_with_its_own_timing_and_colour() {
     let root = Folder::new("timing");
-    let source = long_gop_hlg(root.path());
+    let source = long_gop_hlg(root.path(), "yuv420p10le", false);
     let output = root.path().join("proxy.mov");
     let mut done = Vec::new();
     let plan = ProxyPlan::preferred(180);
@@ -187,7 +190,7 @@ fn a_long_gop_hlg_clip_becomes_an_intra_prores_proxy_with_its_own_timing_and_col
 #[test]
 fn a_proxy_stops_when_its_progress_says_so() {
     let root = Folder::new("cancel");
-    let source = long_gop_hlg(root.path());
+    let source = long_gop_hlg(root.path(), "yuv420p10le", false);
     let mut calls = 0;
     let stopped = block_on(write_proxy(
         input(&source),
@@ -201,4 +204,41 @@ fn a_proxy_stops_when_its_progress_says_so() {
     ));
     assert!(stopped.is_err());
     assert_eq!(calls, 5);
+}
+
+// VideoToolbox can select HEVC directly. Windows needs an adapter LUID
+// and exercises this conversion through write_proxy_on_adapter.
+#[cfg(target_os = "macos")]
+#[test]
+fn proxy_output_promotes_eight_bit_hlg_to_hevc_main10() {
+    verify_hlg8(false);
+    verify_hlg8(true);
+}
+
+#[cfg(target_os = "macos")]
+fn verify_hlg8(full: bool) {
+    let root = Folder::new("hlg8");
+    let source = long_gop_hlg(root.path(), "yuv420p", full);
+    let original = probe(&source).unwrap();
+    let mut expected = original.video_streams().next().unwrap().color;
+    assert_eq!(expected.bits_per_channel, Some(8));
+    assert_eq!(expected.transfer, TransferCharacteristic::Hlg);
+    assert_eq!(
+        expected.range == ferment_engine_media::ColorRange::Full,
+        full
+    );
+    expected.bits_per_channel = Some(10);
+    let output = root.path().join("proxy.mov");
+    let plan = ProxyPlan {
+        codec: ProxyCodec::Hevc,
+        short_edge: 180,
+        acceleration: DecodeAcceleration::Automatic,
+    };
+    let report = block_on(write_proxy(input(&source), 0, &output, plan, &mut |_| true)).unwrap();
+    assert!(report.all_keyframes);
+    assert_eq!(report.pictures, 60);
+    let info = probe(&output).unwrap();
+    let proxy = info.video_streams().next().unwrap();
+    assert_eq!(proxy.color, expected);
+    assert_eq!(proxy.decoder_configuration.description[1] & 31, 2);
 }

@@ -3,7 +3,7 @@ float4 vs(uint vertex : SV_VertexID) : SV_Position {
     return float4(vertex == 1 ? 3 : -1, vertex == 2 ? -3 : 1, 0, 1);
 }
 Texture2D<float2> src : register(t0);
-cbuffer Params : register(b0) { float2 extent; float codes; uint shift; }
+cbuffer Params : register(b0) { float2 extent; float codes; uint shift; float bias; }
 
 uint2 ps(float4 position : SV_Position) : SV_Target {
     uint w,h;
@@ -21,5 +21,5 @@ uint2 ps(float4 position : SV_Position) : SV_Target {
     }
     float2 span = end-start;
     // P010 stores 0..1023 in bits 6..15 of a UNORM16 word.
-    return uint2(round(sum * (codes / (span.x*span.y)))) << shift;
+    return uint2(round(max(0.0, sum * (codes / (span.x*span.y)) + bias))) << shift;
 }

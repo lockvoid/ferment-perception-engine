@@ -100,7 +100,7 @@ impl Pipeline<'_> {
                 let small = MacPixelBuffer::new(reduced.clone())
                     .scaled_planes(w, h)
                     .await?;
-                thumbs.emit(seconds, small.to_rgb24(frame.color)?)?;
+                thumbs.emit(seconds, small.to_rgb24(thumbs.color)?)?;
             }
             self.send(native_frame(reduced, width, height)?, pts, duration)?;
             progress(Some(pts))?;
