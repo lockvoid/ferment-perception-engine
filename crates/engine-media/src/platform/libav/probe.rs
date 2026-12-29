@@ -61,7 +61,7 @@ pub fn probe_stream(source: Box<dyn crate::MediaInput>) -> Result<MediaInfo> {
     info
 }
 
-pub(super) fn describe(input: &mut ffmpeg_next::format::context::Input) -> Result<MediaInfo> {
+pub(super) fn describe(input: &mut super::input::Input) -> Result<MediaInfo> {
     let dxv = dxv_formats(input)?;
     let dv_order = dv_field_order(input)?;
     let priming = priming_per_stream(input);
@@ -97,7 +97,7 @@ pub(super) fn describe(input: &mut ffmpeg_next::format::context::Input) -> Resul
             == ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE
     };
     let streams = input
-        .streams()
+        .admitted_streams()
         .map(|stream| {
             let priming = priming.get(&stream.index()).copied().unwrap_or_default();
             let mut info =
@@ -314,9 +314,9 @@ fn stream_tag(stream: &ffmpeg_next::format::stream::Stream<'_>, key: &CStr) -> O
 }
 
 /// The container's tags. Ogg and FLAC keep theirs on the audio stream.
-fn tags_of(input: &ffmpeg_next::format::context::Input) -> MediaTags {
+fn tags_of(input: &super::input::Input) -> MediaTags {
     let audio = input
-        .streams()
+        .admitted_streams()
         .find(|stream| stream.parameters().medium() == ffmpeg_next::media::Type::Audio);
     let shown = |key: &CStr| {
         // SAFETY: the open context owns its dictionary.
@@ -701,10 +701,10 @@ struct Priming {
 /// Sample-accurate audio depends on both numbers, so the probe pays for a
 /// bounded look at each end of the file.
 fn priming_per_stream(
-    input: &mut ffmpeg_next::format::context::Input,
+    input: &mut super::input::Input,
 ) -> std::collections::HashMap<usize, Priming> {
     let audio: std::collections::HashSet<usize> = input
-        .streams()
+        .admitted_streams()
         .filter(|stream| stream.parameters().medium() == ffmpeg_next::media::Type::Audio)
         .map(|stream| stream.index())
         .collect();

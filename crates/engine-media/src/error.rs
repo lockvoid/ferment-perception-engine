@@ -15,6 +15,9 @@ pub enum MediaError {
     #[error("unsupported codec: {0}")]
     UnsupportedCodec(String),
 
+    #[error("unsupported audio codec: {0}")]
+    UnsupportedAudioCodec(String),
+
     #[error("demux failed: {0}")]
     Demux(String),
 

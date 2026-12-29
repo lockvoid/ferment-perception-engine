@@ -340,7 +340,7 @@ impl LibavAudioDecoder {
         metadata: MediaInfo,
     ) -> Result<Self> {
         let stream = input
-            .streams()
+            .admitted_streams()
             .find(|stream| stream.index() == stream_index as usize)
             .ok_or_else(|| VideoError::InvalidData(format!("no audio stream {stream_index}")))?;
         let parameters = stream.parameters();

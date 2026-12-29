@@ -20,6 +20,7 @@ const BUFFER_BYTES: usize = 32 * 1024;
 pub(in crate::platform) struct Input {
     inner: ffmpeg_next::format::context::Input,
     source: Source,
+    skipped_audio: Vec<usize>,
     pending: Option<ffmpeg_next::Packet>,
 }
 
@@ -74,6 +75,7 @@ impl Input {
                 VideoError::UnsupportedCodec(codec) => {
                     VideoError::UnsupportedCodec(format!("{}: {codec}", path.display()))
                 }
+                error @ VideoError::UnsupportedAudioCodec(_) => error,
                 VideoError::InvalidData(_) => VideoError::InvalidData(message),
                 _ => VideoError::Demux(message),
             }
@@ -145,6 +147,7 @@ impl Input {
         let mut input = Self {
             inner: unsafe { ffmpeg_next::format::context::Input::wrap_with_custom_io(raw, custom) },
             source,
+            skipped_audio: Vec::new(),
             pending: None,
         };
         if input.format().name() == "mpeg" {
@@ -156,9 +159,16 @@ impl Input {
         // SAFETY: live input with no per-stream option dictionaries.
         let status = unsafe { ffi::avformat_find_stream_info(input.as_mut_ptr(), ptr::null_mut()) };
         input.check()?;
-        super::policy::check(&input)?;
+        input.skipped_audio = super::policy::check(&input)?;
         super::check_av("avformat_find_stream_info(stream)", status)?;
         Ok(input)
+    }
+
+    /// Keep libav's original indices for packet reads, seeks and reopens.
+    pub(super) fn admitted_streams(&self) -> impl Iterator<Item = ffmpeg_next::Stream<'_>> {
+        self.inner
+            .streams()
+            .filter(|s| !self.skipped_audio.contains(&s.index()))
     }
 
     pub(super) fn check(&mut self) -> Result<()> {

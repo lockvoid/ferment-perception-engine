@@ -100,7 +100,11 @@ impl AudioPassthroughReader {
         }
         let mut input = Input::path(source)?;
         let raw_stream = input
-            .stream(stream.index as usize)
+            .admitted_streams()
+            .find(|s| {
+                s.index() == stream.index as usize
+                    && s.parameters().medium() == ffmpeg_next::media::Type::Audio
+            })
             .ok_or_else(|| VideoError::InvalidData("source audio track vanished".into()))?;
         let base = TimeBase::new(
             i64::from(raw_stream.time_base().numerator()),

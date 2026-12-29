@@ -57,6 +57,57 @@ fn bytes(path: &Path) -> Box<dyn MediaInput> {
     Box::new(Bytes::new(std::fs::read(path).unwrap()))
 }
 
+// Change only sample descriptions in the two-video, two-AAC test movie.
+// The AAC descriptor inside esds would otherwise override the new fourcc.
+fn alternate_audio(replace: &[usize], tag: &[u8; 4]) -> Box<dyn MediaInput> {
+    let mut data = std::fs::read(fixture("../generated/synthetic-multitrack.mp4")).unwrap();
+    let entries: Vec<_> = data
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, b)| (b == b"stsd").then_some(i + 16))
+        .collect();
+    assert_eq!(entries.len(), 4);
+    for &index in replace {
+        let offset = entries[index];
+        assert_eq!(&data[offset..offset + 4], b"mp4a");
+        assert_eq!(&data[offset + 36..offset + 40], b"esds");
+        data[offset..offset + 4].copy_from_slice(tag);
+        data[offset + 36..offset + 40].copy_from_slice(b"free");
+    }
+    Box::new(Bytes::new(data))
+}
+
+#[test]
+fn alternate_audio_preserves_source_indices_and_decodes_the_selected_tracks() {
+    let original = probe_stream(alternate_audio(&[], b"apac")).unwrap();
+    for (skip, keep, tag) in [(2, 3, b"apac"), (3, 2, b"apac"), (2, 3, b"zzzz")] {
+        let source = || alternate_audio(&[skip], tag);
+        let info = probe_stream(source()).unwrap();
+        assert_eq!(info.audio_streams().count(), 1);
+        assert_eq!(info.audio_streams().next(), original.stream(keep));
+        assert_eq!(info.video_streams().count(), 2);
+        assert!(info.stream(skip as u32).is_none());
+        assert!(LibavAudioIo.open_stream(source(), skip as u32).is_err());
+        let mut audio = LibavAudioIo.open_stream(source(), keep).unwrap();
+        let pcm = block_on(audio.decode_next()).unwrap().unwrap();
+        assert!(pcm.samples.iter().any(|x| x.abs() > 0.001));
+        block_on(audio.seek(ferment_engine_media::MediaTime::ZERO)).unwrap();
+        let replay = block_on(audio.decode_next()).unwrap().unwrap();
+        assert_eq!(replay.start, pcm.start);
+        assert!(replay.samples.iter().any(|x| x.abs() > 0.001));
+        let mut video = LibavVideoIo
+            .open_stream(source(), 0, software(DecodeOutput::CpuBgra8))
+            .unwrap();
+        assert!(block_on(video.decode_next()).unwrap().is_some());
+    }
+}
+
+#[test]
+fn alternate_audio_without_a_playable_track_reports_the_audio_codec() {
+    let error = probe_stream(alternate_audio(&[2, 3], b"apac")).unwrap_err();
+    assert_eq!(error.to_string(), "unsupported audio codec: apple_apac");
+}
+
 #[test]
 fn both_inputs_deny_unlisted_containers_and_still_png() {
     for name in ["denied.asf", "still.png"] {

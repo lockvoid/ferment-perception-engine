@@ -154,7 +154,13 @@ pub(super) fn decoder(stream: &Stream<'_>, hardware: bool) -> Result<Codec> {
         })
 }
 
-pub(super) fn check(input: &ffmpeg_next::format::context::Input) -> Result<()> {
+/// Return source indices of unsupported audio alternatives. A movie may
+/// carry both stereo and spatial sound, in either order. Never silently
+/// drop the entire soundtrack.
+pub(super) fn check(input: &ffmpeg_next::format::context::Input) -> Result<Vec<usize>> {
+    let mut skipped = Vec::new();
+    let mut first_unsupported = None;
+    let mut has_audio = false;
     for stream in input.streams() {
         if stream
             .disposition()
@@ -162,8 +168,16 @@ pub(super) fn check(input: &ffmpeg_next::format::context::Input) -> Result<()> {
         {
             continue;
         }
-        if matches!(stream.parameters().medium(), Type::Video | Type::Audio) {
-            if stream.parameters().medium() == Type::Video {
+        match stream.parameters().medium() {
+            Type::Audio => match decoder(&stream, false) {
+                Ok(_) => has_audio = true,
+                Err(VideoError::UnsupportedCodec(name)) => {
+                    first_unsupported.get_or_insert(name);
+                    skipped.push(stream.index());
+                }
+                Err(error) => return Err(error),
+            },
+            Type::Video => {
                 let parameters = stream.parameters();
                 // SAFETY: the parameters belong to this live stream.
                 let tag = unsafe { (*parameters.as_ptr()).codec_tag.to_le_bytes() };
@@ -173,16 +187,20 @@ pub(super) fn check(input: &ffmpeg_next::format::context::Input) -> Result<()> {
                 if tag == *b"DXD4" {
                     return Err(VideoError::UnsupportedCodec("DXD4".into()));
                 }
+                let codec = decoder(&stream, false)?;
+                if codec.id() == ffmpeg_next::codec::Id::PNG
+                    && !input.format().name().split(',').any(|n| n == "mov")
+                {
+                    return Err(VideoError::UnsupportedCodec("png".into()));
+                }
             }
-            let codec = decoder(&stream, false)?;
-            if codec.id() == ffmpeg_next::codec::Id::PNG
-                && !input.format().name().split(',').any(|n| n == "mov")
-            {
-                return Err(VideoError::UnsupportedCodec("png".into()));
-            }
+            _ => {}
         }
     }
-    Ok(())
+    if !has_audio && let Some(name) = first_unsupported {
+        return Err(VideoError::UnsupportedAudioCodec(name));
+    }
+    Ok(skipped)
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
