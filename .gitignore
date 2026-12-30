@@ -92,3 +92,11 @@ rustc-ice-*.txt
 *.pem
 .cargo/credentials
 .cargo/credentials.toml
+
+# External media and locally generated decoder workloads.
+/crates/engine-media/tests/fixtures/samples/
+/crates/engine-media/tests/fixtures/gpu/hd.mp4
+/crates/engine-media/tests/fixtures/gpu/hevc-4k.mov
+/crates/engine-media/tests/fixtures/gpu/prores-4k.mov
+/crates/engine-media/tests/fixtures/gpu/hlg/
+/crates/engine-media/tests/fixtures/gpu/stress/

@@ -1,4 +1,29 @@
-# Generated video fixtures
+# Media fixtures
+
+Perception and HyprZero can share this directory. Set absolute paths from the
+Perception repository root before switching to the application checkout.
+
+```sh
+export FERMENT_VIDEO_FIXTURES="$PWD/crates/engine-media/tests/fixtures"
+export FERMENT_TEST_FIXTURES="$FERMENT_VIDEO_FIXTURES"
+export FERMENT_GATE_CLIPS="$FERMENT_VIDEO_FIXTURES/gpu"
+export FERMENT_TEST_VIDEO_CLIPS="$FERMENT_GATE_CLIPS/hlg"
+export FERMENT_VIDEO_SAMPLES="$FERMENT_VIDEO_FIXTURES/samples"
+```
+
+| Location | Use |
+| --- | --- |
+| `generated/`, `import/`, `hap/`, `hostile/`, `review/` | Small integration inputs. HyprZero uses `FERMENT_VIDEO_FIXTURES` and Perception uses `FERMENT_TEST_FIXTURES` for tests that accept a root override. |
+| [gpu/](gpu/README.md) | Native decoder fixtures and the local `hd.mp4` for GPU interop. `FERMENT_GATE_CLIPS` points here. |
+| `gpu/hlg/` | 24 local synthetic HLG clips for HyprZero's index and thumbnail tests. |
+| `gpu/stress/` | Two local 4K PQ clips for the [opt-in seek test](gpu/README.md#4k-seek-test). |
+| `samples/` | Separately supplied DXV, Hap and NotchLC media. [samples.toml](samples.toml) records sources, edits and SHA-256 digests relative to this folder. Keep private samples and their source material here too. |
+
+Git ignores the large local inputs and the entire `samples/` directory.
+Regular tests need no external downloads. Keep generated proxies, recordings
+and test results outside the fixture tree.
+
+## Generated video and audio
 
 `generate.sh` creates the 3 container × 3 codec matrix used by the integration
 tests. Every clip is a deterministic 64×48, 12-frame test pattern. H.264 and
@@ -52,4 +77,5 @@ vectors stay outside Git.
 `01b3d290e63ddcbb8b3f69817509939a21f1c9b2bfe32040a8501f603705077f`) is a
 byte-identical copy of the Cuts iOS fixture of the same name: a three-track
 AAC MOV whose delayed tracks `libav_audio_delayed.rs` checks against frozen
-stream tables. A fixture root in `FERMENT_ENGINE_FIXTURES_DIR` still wins.
+stream tables. That test checks `FERMENT_ENGINE_SUPPLEMENT_FIXTURES_DIR` and
+then `FERMENT_ENGINE_FIXTURES_DIR` before using this directory.

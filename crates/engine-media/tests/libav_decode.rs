@@ -228,9 +228,7 @@ fn gpu_planes_hold_the_stream_s_own_codes_in_an_uncompressed_bi_planar_layout() 
     let open = |path: &Path, options| block_on(LibavVideoIo.open_decoder_with(path, 0, options));
     // The 64x48 fixtures may require software. Use hardware-sized inputs
     // for positive GPU guarantees, and probe the tiny case separately.
-    let root = std::env::var_os("FERMENT_GATE_CLIPS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gpu"));
+    let root = gpu_fixture_dir();
     for (name, format) in [
         ("ref16.mp4", kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
         (
@@ -584,6 +582,69 @@ fn output_size_delivers_that_exact_size() {
     }
 }
 
+#[test]
+#[ignore = "requires the two local 4K HEVC clips in tests/fixtures/gpu/stress"]
+fn hdr_4k_hevc_preview_seeks() {
+    use ferment_engine_media::{
+        Codec, CpuPixelFormat, DecodeAcceleration, DecodeOutput, MediaTime, TimeBase,
+        TransferCharacteristic,
+    };
+
+    let root = gpu_fixture_dir().join("stress");
+    for name in [
+        "HDR-02-Netflix-Meridian-4K60.mp4",
+        "HDR-03-Netflix-Chimera-Coaster-4K60.mp4",
+    ] {
+        let path = root.join(name);
+        assert!(path.is_file(), "missing stress fixture {}", path.display());
+        let info = block_on(LibavVideoIo.probe(&path)).unwrap();
+        let stream = info.video_streams().next().unwrap();
+        assert_eq!(stream.codec, Codec::Hevc, "{name}");
+        assert_eq!(
+            (stream.width, stream.height),
+            (Some(3840), Some(2160)),
+            "{name}"
+        );
+        assert_eq!(stream.frame_rate, Some((60_000, 1001)), "{name}");
+        assert_eq!(stream.color.transfer, TransferCharacteristic::Pq, "{name}");
+        assert_eq!(stream.color.bits_per_channel, Some(10), "{name}");
+
+        let size = (960, 540);
+        let options = DecodeOptions {
+            output: DecodeOutput::CpuBgra8,
+            output_size: Some(size),
+            acceleration: DecodeAcceleration::Software,
+            ..Default::default()
+        };
+        let mut decoder =
+            block_on(LibavVideoIo.open_decoder_with(&path, stream.index, options)).unwrap();
+        let clock = TimeBase::new(1001, 60_000).unwrap();
+        let mut preview = |index| {
+            let target = MediaTime::new(index, clock).rescale(stream.time_base);
+            block_on(decoder.seek(target)).unwrap();
+            let frame = block_on(decoder.decode_next()).unwrap().unwrap();
+            assert_eq!(frame.pts, target, "{name} frame {index}");
+            assert_eq!((frame.width, frame.height), size, "{name}");
+            assert_eq!(
+                frame.color.transfer,
+                TransferCharacteristic::Bt709,
+                "{name}"
+            );
+            let FrameBuffer::Cpu(cpu) = frame.buffer else {
+                panic!("{name} did not return a CPU preview");
+            };
+            assert_eq!(cpu.format, CpuPixelFormat::Bgra8);
+            cpu.packed_rgba8().unwrap()
+        };
+
+        // Both positions are inside a GOP. Jump away with frames still
+        // queued, then revisit the same picture without decoding the clip.
+        let early = preview(1205);
+        assert!(preview(8833) != early, "{name} returned stale pixels");
+        assert!(preview(1205) == early, "{name} changed after seeking back");
+    }
+}
+
 /// Opening a stream that is not video is a refusal, not a panic or an empty
 /// decode — `MediaKind` is the caller's to check, and the backend says so.
 #[test]
@@ -625,6 +686,12 @@ fn decode_remaining(decoder: &mut dyn DecodeSession) -> Vec<VideoFrame> {
 
 fn rgb_bytes(frame: &VideoFrame) -> Vec<u8> {
     frame.to_cpu_rgb().unwrap().data.as_ref().to_vec()
+}
+
+fn gpu_fixture_dir() -> PathBuf {
+    std::env::var_os("FERMENT_GATE_CLIPS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gpu"))
 }
 
 fn fixture_path(name: &str) -> PathBuf {
